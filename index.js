@@ -11,16 +11,17 @@ const DATA_FILE=process.env.DATA_FILE||path.join(DATA_DIR,'data.json');
 const BACKUP_FILE=path.join(DATA_DIR,'backup.json');
 console.log('DATA_DIR',DATA_DIR,'exists',fs.existsSync(DATA_DIR));
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let store={monitors:[],groups:[],tg:{},events:[],adminPassword:''};
+let store={monitors:[],groups:[],tg:{},events:[],adminPassword:'',mysqlUrl:''};
 function adminPassword(){return store.adminPassword||ADMIN_PASSWORD;}
 function sanitize(a){return Array.isArray(a)?a.filter(m=>m&&typeof m==='object'&&m.url).map(m=>({name:String(m.name||'监控'),url:String(m.url),type:m.type||'https',group:m.group||'默认分组',codes:m.codes||'200-399',up:!!m.up,code:m.code||0,msg:m.msg||'',latency:m.latency||0,checked:m.checked||0,history:Array.isArray(m.history)?m.history:[],alerted:!!m.alerted})):[]}
-function load(){try{const d=JSON.parse(fs.readFileSync(DATA_FILE,'utf8'));store={monitors:sanitize(d.monitors||d),groups:Array.isArray(d.groups)?d.groups:[],tg:d.tg||{},events:Array.isArray(d.events)?d.events:[],adminPassword:typeof d.adminPassword==='string'?d.adminPassword:''};}catch(e){}return store;}
+function load(){try{const d=JSON.parse(fs.readFileSync(DATA_FILE,'utf8'));store={monitors:sanitize(d.monitors||d),groups:Array.isArray(d.groups)?d.groups:[],tg:d.tg||{},events:Array.isArray(d.events)?d.events:[],adminPassword:typeof d.adminPassword==='string'?d.adminPassword:'',mysqlUrl:typeof d.mysqlUrl==='string'?d.mysqlUrl:''};}catch(e){}return store;}
 function save(){try{fs.writeFileSync(DATA_FILE,JSON.stringify(store,null,2));}catch(e){console.error('save',e.message)}}
 load();
 function codeExpected(code,rule){for(const part of String(rule).split(/[,，;；\s]+/).filter(Boolean)){const p=part.toLowerCase();if(/^\dxx$/.test(p)&&Math.floor(code/100)===+p[0])return true;const m=p.match(/^(\d+)-(\d+)$/);if(m&&code>=+m[1]&&code<=+m[2])return true;if(/^\d+$/.test(p)&&code===+p)return true;}return false;}
 function cleanHostPort(raw){let s=String(raw||'').trim();s=s.replace(/^[a-z][a-z0-9+.-]*:\/\//i,'');if(s.includes('@'))s=s.slice(s.lastIndexOf('@')+1);return s.split(/[/?#]/)[0];}
 // ---- MySQL 备份/恢复（mysql2，未配置时本地 backup.json 兜底）----
 function mysqlConfig(){
+  if(store.mysqlUrl)return store.mysqlUrl;
   if(process.env.MYSQL_URL)return process.env.MYSQL_URL;
   if(process.env.MYSQL_HOST)return{host:process.env.MYSQL_HOST,port:+(process.env.MYSQL_PORT||3306),user:process.env.MYSQL_USER,password:process.env.MYSQL_PASSWORD,database:process.env.MYSQL_DATABASE};
   return null;
@@ -33,7 +34,7 @@ async function mysqlConn(){
   return conn;
 }
 async function backupToMysql(){
-  const data=JSON.stringify(store);
+  const data=JSON.stringify({...store,adminPassword:undefined,mysqlUrl:undefined});
   const conn=await mysqlConn();
   if(!conn){fs.writeFileSync(BACKUP_FILE,data);return'未配置 MySQL，已备份到本地 backup.json';}
   try{await conn.execute('INSERT INTO pymonitor_backup(data) VALUES(?)',[data]);return'✅ 已备份到 MySQL';}
@@ -48,7 +49,7 @@ async function restoreFromMysql(){
   }
   else{try{const[rows]=await conn.execute('SELECT data FROM pymonitor_backup ORDER BY id DESC LIMIT 1');if(!rows.length)throw new Error('MySQL 里还没有备份');raw=rows[0].data;}finally{await conn.end().catch(()=>{});}}
   const d=JSON.parse(raw);
-  store={monitors:sanitize(d.monitors||d),groups:Array.isArray(d.groups)?d.groups:[],tg:d.tg||{},events:Array.isArray(d.events)?d.events:[],adminPassword:typeof d.adminPassword==='string'&&d.adminPassword?d.adminPassword:store.adminPassword};
+  store={monitors:sanitize(d.monitors||d),groups:Array.isArray(d.groups)?d.groups:[],tg:d.tg||{},events:Array.isArray(d.events)?d.events:[],adminPassword:typeof d.adminPassword==='string'&&d.adminPassword?d.adminPassword:store.adminPassword,mysqlUrl:store.mysqlUrl};
   save(); return conn?'✅ 已从 MySQL 恢复':'✅ 已从本地 backup.json 恢复';
 }
 // ---- 检测：HTTP/HTTPS/TCP/PING/MySQL/MariaDB（net socket 真连 3306）----
@@ -190,7 +191,7 @@ ${admin?`<form method="post" action="/add"><input name="name" placeholder="名�
 :``}
 <div id="setbtn" style="position:fixed;left:14px;bottom:14px;z-index:50"><button type="button" style="border-radius:999px;box-shadow:0 0 18px rgba(56,189,248,.6)" onclick="const e=document.getElementById('setpanel');e.style.display=e.style.display==='none'?'block':'none'">⚙️ 设置</button></div>
 <div class="srv" id="setpanel" style="display:none;position:fixed;left:14px;bottom:66px;z-index:49;width:min(340px,calc(100vw - 28px));max-height:70vh;overflow:auto;line-height:1.6"><style>#setpanel button{padding:6px 10px;font-size:13px;margin:2px}#setpanel .row{margin:8px 0}#setpanel .lab{color:#9fc7e8;font-size:12px;display:block;margin-bottom:4px}</style><b>⚙️ 设置</b><div class="row"><span class="lab">字体大小 <span id="fontval"></span></span><input type="range" min="0.7" max="1.6" step="0.05" id="fontslider" style="width:100%" oninput="setFont(this.value)"><div style="display:flex;justify-content:space-between;font-size:11px;color:#9fc7e8"><span>超小</span><span>中</span><span>超大</span></div></div><div class="row"><span class="lab">皮肤颜色 <span id="skinval">军蓝</span></span><input type="range" min="0" max="5" step="1" id="skinslider" style="width:100%" oninput="setSkinIdx(this.value)"><div style="display:flex;justify-content:space-between;font-size:11px;color:#9fc7e8"><span>军蓝</span><span>夜间</span><span>星云紫</span><span>翡翠绿</span><span>胭脂红</span><span>琥珀金</span></div></div><div style="margin-top:10px"><b>🔑 修改管理员密码</b><form method="post" action="/changepassword"><input type="password" name="current" placeholder="当前密码" required style="width:100%;margin:6px 0"><input type="password" name="newpass" placeholder="新密码（至少4位）" required minlength="4" style="width:100%;margin:6px 0"><input type="password" name="confirm" placeholder="再输一次新密码" required style="width:100%;margin:6px 0"><button>修改密码</button></form><div style="color:#9fc7e8;font-size:12px">改后需用新密码重新登录。</div></div><div style="margin-top:10px"><b>✈️ 电报故障推送</b><form method="post" action="/tg"><input name="token" placeholder="Bot Token" style="width:100%;margin:6px 0"><input name="chat" placeholder="Chat ID" style="width:100%;margin:6px 0"><button>保存电报推送</button></form><form method="post" action="/tgtest"><button>发送测试消息</button></form><div style="color:#9fc7e8;font-size:12px">故障/恢复时推送到电报，留空保存可关闭。</div></div>
-<div style="margin-top:10px"><b>🗄️ MySQL 备份与恢复</b><div style="color:#9fc7e8;font-size:12px">配置 MYSQL_URL（或 MYSQL_HOST 等）后可用；未配置自动用本地文件。</div><form method="post" action="/mysql-backup"><button>⬆️ 一键备份到 MySQL</button></form><form method="post" action="/mysql-restore" onsubmit="return confirm('确定从 MySQL 恢复吗？当前数据会被覆盖')"><button>⬇️ 一键从 MySQL 恢复</button></form></div>
+<div style="margin-top:10px"><b>🗄️ MySQL 远程备份与恢复</b><div style="color:#9fc7e8;font-size:12px">${store.mysqlUrl?'✅ 已保存远程 MySQL 地址':'还没填远程 MySQL 地址，填好保存后就能远程备份'}<br>格式：mysql://账号:密码@主机:3306/数据库名</div><form method="post" action="/mysql-config"><input type="password" name="mysqlUrl" placeholder="粘贴 MYSQL_URL 远程地址" autocomplete="off" style="width:100%;margin:6px 0"><button type="submit" onclick="this.textContent='保存中…'">💾 保存 MySQL 地址</button></form><form method="post" action="/mysql-backup"><button type="submit" onclick="this.textContent='备份中…'">⬆️ 一键备份到 MySQL</button></form><form method="post" action="/mysql-restore" onsubmit="return confirm('确定从 MySQL 恢复吗？当前数据会被覆盖')"><button type="submit" onclick="this.textContent='恢复中…'">⬇️ 一键从 MySQL 恢复</button></form></div>
 <div style="margin-top:10px"><b>💾 数据备份</b> <a href="/backup" style="color:#7dd3fc">导出备份 JSON</a>
 <div style="margin:6px 0"><input type="file" id="impfile" accept=".json,application/json" style="width:100%"><button type="button" onclick="importFile()">📂 从本地文件恢复</button></div>
 <script>async function importFile(){const f=document.getElementById('impfile').files[0];if(!f){alert('先选备份文件');return}const t=await f.text();const fd=new FormData();fd.append('data',t);const r=await fetch('/restore',{method:'POST',body:fd});alert(r.ok?'恢复成功':'恢复失败');location.reload()}</script>
@@ -248,7 +249,7 @@ const server=http.createServer(async(req,res)=>{
     if(u.pathname==='/public'||u.pathname==='/status')return send(res,200,publicPage(store.monitors));
     if(u.pathname==='/backup'){
       if(!authed(req))return send(res,401,'请先登录','text/plain;charset=utf-8');
-      return send(res,200,JSON.stringify({...store,adminPassword:undefined},null,2),'application/json',{'Content-Disposition':'attachment; filename="pymonitor-backup.json"'});
+      return send(res,200,JSON.stringify({...store,adminPassword:undefined,mysqlUrl:undefined},null,2),'application/json',{'Content-Disposition':'attachment; filename="pymonitor-backup.json"'});
     }
     if(u.pathname==='/webproxy'){
       if(!authed(req))return send(res,401,'请先登录后再用','text/plain;charset=utf-8');
@@ -296,6 +297,7 @@ const server=http.createServer(async(req,res)=>{
         if(!tk||!ch)msg='❌ 还没保存 Bot Token / Chat ID，先在设置里填好保存，再点测试。';
         else{try{const r=await fetch(`https://api.telegram.org/bot${tk}/sendMessage`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:ch,text:'✅ PyMonitor 电报推送测试成功'})});const j=await r.json().catch(()=>({}));msg=j.ok?'✅ 测试消息已发出，去电报看看收到没。':`❌ 电报拒绝了：${j.description||('HTTP '+r.status)}`;}catch(e){msg='❌ 连不上电报接口：'+String(e.message||e).slice(0,120);}}
       }
+      else if(u.pathname==='/mysql-config'){const v=String(f.get('mysqlUrl')||'').trim();if(!/^mysql:\/\//i.test(v))msg='❌ 地址不对，要以 mysql:// 开头';else{store.mysqlUrl=v;save();msg='✅ MySQL 远程地址已保存，现在点一键备份';}}
       else if(u.pathname==='/mysql-backup'){try{msg=await backupToMysql();}catch(e){msg='❌ MySQL 备份失败：'+String(e.message||e).slice(0,160);}}
       else if(u.pathname==='/mysql-restore'){try{msg=await restoreFromMysql();runChecks();}catch(e){const m=String(e.message||e);msg=/未配置 MySQL|本地备份|MySQL 里还没有备份/.test(m)?'❌ '+m:'❌ MySQL 恢复失败，请检查 MYSQL_URL 配置后再试。';}}
       else if(u.pathname==='/restore'){
