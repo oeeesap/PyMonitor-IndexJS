@@ -8,9 +8,10 @@ const ADMIN_PASSWORD=process.env.ADMIN_PASSWORD||'admin';
 const DATA_FILE=process.env.DATA_FILE||path.join(__dirname,'data.json');
 const BACKUP_FILE=path.join(__dirname,'backup.json');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let store={monitors:[],groups:[],tg:{},events:[]};
+let store={monitors:[],groups:[],tg:{},events:[],adminPassword:''};
+function adminPassword(){return store.adminPassword||ADMIN_PASSWORD;}
 function sanitize(a){return Array.isArray(a)?a.filter(m=>m&&typeof m==='object'&&m.url).map(m=>({name:String(m.name||'监控'),url:String(m.url),type:m.type||'https',group:m.group||'默认分组',codes:m.codes||'200-399',up:!!m.up,code:m.code||0,msg:m.msg||'',latency:m.latency||0,checked:m.checked||0,history:Array.isArray(m.history)?m.history:[],alerted:!!m.alerted})):[]}
-function load(){try{const d=JSON.parse(fs.readFileSync(DATA_FILE,'utf8'));store={monitors:sanitize(d.monitors||d),groups:Array.isArray(d.groups)?d.groups:[],tg:d.tg||{},events:Array.isArray(d.events)?d.events:[]};}catch(e){}return store;}
+function load(){try{const d=JSON.parse(fs.readFileSync(DATA_FILE,'utf8'));store={monitors:sanitize(d.monitors||d),groups:Array.isArray(d.groups)?d.groups:[],tg:d.tg||{},events:Array.isArray(d.events)?d.events:[],adminPassword:typeof d.adminPassword==='string'?d.adminPassword:''};}catch(e){}return store;}
 function save(){try{fs.writeFileSync(DATA_FILE,JSON.stringify(store,null,2));}catch(e){console.error('save',e.message)}}
 load();
 function codeExpected(code,rule){for(const part of String(rule).split(/[,，;；\s]+/).filter(Boolean)){const p=part.toLowerCase();if(/^\dxx$/.test(p)&&Math.floor(code/100)===+p[0])return true;const m=p.match(/^(\d+)-(\d+)$/);if(m&&code>=+m[1]&&code<=+m[2])return true;if(/^\d+$/.test(p)&&code===+p)return true;}return false;}
@@ -41,7 +42,7 @@ async function restoreFromMysql(){
   if(!conn){raw=fs.readFileSync(BACKUP_FILE,'utf8');}
   else{try{const[rows]=await conn.execute('SELECT data FROM pymonitor_backup ORDER BY id DESC LIMIT 1');if(!rows.length)throw new Error('MySQL 里还没有备份');raw=rows[0].data;}finally{await conn.end().catch(()=>{});}}
   const d=JSON.parse(raw);
-  store={monitors:sanitize(d.monitors||d),groups:Array.isArray(d.groups)?d.groups:[],tg:d.tg||{},events:Array.isArray(d.events)?d.events:[]};
+  store={monitors:sanitize(d.monitors||d),groups:Array.isArray(d.groups)?d.groups:[],tg:d.tg||{},events:Array.isArray(d.events)?d.events:[],adminPassword:typeof d.adminPassword==='string'&&d.adminPassword?d.adminPassword:store.adminPassword};
   save(); return conn?'✅ 已从 MySQL 恢复':'✅ 已从本地 backup.json 恢复';
 }
 // ---- 检测：HTTP/HTTPS/TCP/PING/MySQL/MariaDB（net socket 真连 3306）----
@@ -102,7 +103,7 @@ async function runChecks(){
     save();
   }catch(e){console.error('runChecks',e.message);} finally{checking=false;}
 }
-function authed(req){return (req.headers.cookie||'').includes('pm_auth='+ADMIN_PASSWORD);}
+function authed(req){return (req.headers.cookie||'').includes('pm_auth='+encodeURIComponent(adminPassword()));}
 // 服务器真实位置/天气（ip-api 定位本机出口 IP，缓存1小时）
 let srvInfo={country:'',city:'',colo:'Node.js',latitude:0,longitude:0},srvAt=0;
 async function serverInfo(){
@@ -117,8 +118,8 @@ function publicPage(list){
   const cards=list.map(m=>`<article class="mcard ${m.up?'up':'down'}"><div class="mtop"><div class="sym">${esc(mask(m.name)[0].toUpperCase())}<i></i></div><div class="mtitle"><h3>${esc(mask(m.name))}</h3><span class="pill">${m.up?'● 在线':'● 离线'}</span></div><div class="lat">${m.latency??'-'} ms</div></div><div class="hist">${(m.history||[]).map(h=>`<i class="${h}"></i>`).join('')}${'<i class="empty"></i>'.repeat(Math.max(0,36-(m.history||[]).length))}</div></article>`).join('');
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>公开状态页 · PyMonitor</title><style>*{box-sizing:border-box}body{margin:0;font-family:system-ui;background:radial-gradient(900px 500px at 80% -10%,#1d4ed866,transparent),linear-gradient(160deg,#0a1f3d,#061226);color:#eaf6ff;min-height:100vh;padding:22px}.wrap{max-width:900px;margin:0 auto}h1{margin:0;font-size:30px}.sub{color:#9fc7e8;margin:6px 0 16px}.stats{display:grid;grid-template-columns:1fr 1fr;gap:14px}.stat{border-radius:18px;padding:18px;background:rgba(14,42,80,.85);border:1px solid rgba(56,189,248,.4)}.stat b{font-size:32px;display:block}.grid{display:grid;gap:14px;margin-top:16px}.mcard{background:rgba(10,28,56,.9);border:1px solid rgba(52,211,153,.45);border-radius:18px;padding:16px}.mcard.down{border-color:rgba(251,113,133,.55)}.mtop{display:flex;gap:12px;align-items:center}.sym{position:relative;width:52px;height:52px;flex:none;border-radius:50%;display:grid;place-items:center;font-size:22px;font-weight:800;background:radial-gradient(circle at 35% 30%,#2dd4bf,#0f766e)}.sym i{position:absolute;right:1px;bottom:3px;width:11px;height:11px;border-radius:50%;background:#22e584;border:2px solid #081a36}.down .sym i{background:#ff4d6d}.mtitle{flex:1}.mtitle h3{margin:0}.pill{display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;background:rgba(34,229,132,.15);color:#34d399;font-size:12px}.down .pill{background:rgba(255,77,109,.15);color:#fb7185}.lat{font-size:20px;font-weight:800;color:#7dd3fc}.hist{display:flex;gap:2px;margin-top:12px}.hist i{flex:1;height:18px;border-radius:3px;background:#22e584}.hist i.down{background:#ff4d6d}.hist i.empty{background:rgba(255,255,255,.12)}</style></head><body><div class="wrap"><h1>公开状态页<span style="color:#38bdf8">.</span></h1><div class="sub">服务运行状态 · 每分钟自动检测</div><div class="stats"><div class="stat"><small>在线率</small><b>${rate}%</b><small>${up} / ${list.length} 个服务在线</small></div><div class="stat"><small>监控项目</small><b>${list.length}</b><small>已配置项目</small></div></div><div class="grid">${cards||'<p style="color:#9fc7e8">暂无监控</p>'}</div></div></body></html>`;
 }
-function loginPage(){
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>登录 · PyMonitor</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui;background:radial-gradient(800px 500px at 80% -10%,#1d4ed866,transparent),linear-gradient(160deg,#0a1f3d,#061226);color:#eaf6ff}.card{width:min(360px,calc(100vw - 32px));padding:28px;border-radius:20px;background:rgba(14,42,80,.85);border:1px solid rgba(56,189,248,.45);box-shadow:0 0 30px rgba(56,189,248,.25);text-align:center}.logo{width:64px;height:64px;margin:0 auto 12px;border-radius:50%;display:grid;place-items:center;font-size:30px;background:radial-gradient(circle at 35% 30%,#7dd3fc,#2563eb);box-shadow:0 0 24px rgba(56,189,248,.7)}input{width:100%;box-sizing:border-box;padding:13px;border-radius:12px;border:1px solid rgba(125,211,252,.5);background:rgba(2,12,28,.75);color:#eaf6ff;margin:14px 0}button{width:100%;padding:13px;border-radius:12px;border:0;background:linear-gradient(135deg,#38bdf8,#2563eb);color:#fff;font-weight:800;cursor:pointer}.pill{display:inline-block;padding:4px 12px;border-radius:999px;background:rgba(34,229,132,.15);color:#34d399;font-size:12px}</style></head><body><div class="card"><div class="logo">🛡️</div><h1 style="margin:0">PyMonitor</h1><p class="pill">● 监控服务运行中</p><form method="post" action="/login"><input type="password" name="password" placeholder="管理员密码" autofocus><button>登录</button></form><p><a href="/public" style="color:#7dd3fc">← 公开状态页</a></p></div></body></html>`;
+function loginPage(msg=''){
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>登录 · PyMonitor</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui;background:radial-gradient(800px 500px at 80% -10%,#1d4ed866,transparent),linear-gradient(160deg,#0a1f3d,#061226);color:#eaf6ff}.card{width:min(360px,calc(100vw - 32px));padding:28px;border-radius:20px;background:rgba(14,42,80,.85);border:1px solid rgba(56,189,248,.45);box-shadow:0 0 30px rgba(56,189,248,.25);text-align:center}.logo{width:64px;height:64px;margin:0 auto 12px;border-radius:50%;display:grid;place-items:center;font-size:30px;background:radial-gradient(circle at 35% 30%,#7dd3fc,#2563eb);box-shadow:0 0 24px rgba(56,189,248,.7)}input{width:100%;box-sizing:border-box;padding:13px;border-radius:12px;border:1px solid rgba(125,211,252,.5);background:rgba(2,12,28,.75);color:#eaf6ff;margin:14px 0}button{width:100%;padding:13px;border-radius:12px;border:0;background:linear-gradient(135deg,#38bdf8,#2563eb);color:#fff;font-weight:800;cursor:pointer}.pill{display:inline-block;padding:4px 12px;border-radius:999px;background:rgba(34,229,132,.15);color:#34d399;font-size:12px}</style></head><body><div class="card"><div class="logo">🛡️</div><h1 style="margin:0">PyMonitor</h1><p class="pill">● 监控服务运行中</p>${msg?`<p style="color:#7dd3fc">${esc(msg)}</p>`:``}<form method="post" action="/login"><input type="password" name="password" placeholder="管理员密码" autofocus><button>登录</button></form><p><a href="/public" style="color:#7dd3fc">← 公开状态页</a></p></div></body></html>`;
 }
 function page(list,admin,cf={},view='',groups=[],events=[],msg=''){
   if(view==='offline')list=list.filter(m=>!m.up); const up=list.filter(m=>m.up).length, down=list.length-up;
@@ -176,7 +177,7 @@ ${view==='public'?'#setpanel,#setbtn,form,.proxy,#q,#clock{display:none!importan
 ${admin?`<form method="post" action="/add"><input name="name" placeholder="名称" required><input name="url" placeholder="https://example.com 或 MySQL 只填 host:3306（不要带账号密码）" required><select name="type" style="padding:12px;border-radius:12px;background:rgba(2,12,28,.85);color:#eaf6ff;border:1px solid rgba(125,211,252,.5)"><option value="http">HTTP</option><option value="https" selected>HTTPS</option><option value="tcp">TCP</option><option value="mysql">MYSQL</option><option value="mariadb">MARIADB</option><option value="ping">PING</option></select><select name="group" style="padding:12px;border-radius:12px;background:rgba(2,12,28,.85);color:#eaf6ff;border:1px solid rgba(125,211,252,.5)"><option value="默认分组">默认分组</option>${[...new Set([...groups,...list.map(m=>m.group||'默认分组')])].filter(g=>g!=='默认分组').map(g=>`<option value="${esc(g)}">${esc(g)}</option>`).join('')}</select><input name="codes" placeholder="有效状态码 200-399" value="200-399" style="max-width:170px"><button>＋ 添加监控</button></form><form method="post" action="/check"><button>立即检测</button></form>`
 :``}
 <div id="setbtn" style="position:fixed;left:14px;bottom:14px;z-index:50"><button type="button" style="border-radius:999px;box-shadow:0 0 18px rgba(56,189,248,.6)" onclick="const e=document.getElementById('setpanel');e.style.display=e.style.display==='none'?'block':'none'">⚙️ 设置</button></div>
-<div class="srv" id="setpanel" style="display:none;position:fixed;left:14px;bottom:66px;z-index:49;width:min(340px,calc(100vw - 28px));max-height:70vh;overflow:auto;line-height:1.6"><style>#setpanel button{padding:6px 10px;font-size:13px;margin:2px}#setpanel .row{margin:8px 0}#setpanel .lab{color:#9fc7e8;font-size:12px;display:block;margin-bottom:4px}</style><b>⚙️ 设置</b><div class="row"><span class="lab">字体大小 <span id="fontval"></span></span><input type="range" min="0.7" max="1.6" step="0.05" id="fontslider" style="width:100%" oninput="setFont(this.value)"><div style="display:flex;justify-content:space-between;font-size:11px;color:#9fc7e8"><span>超小</span><span>中</span><span>超大</span></div></div><div class="row"><span class="lab">皮肤颜色 <span id="skinval">军蓝</span></span><input type="range" min="0" max="5" step="1" id="skinslider" style="width:100%" oninput="setSkinIdx(this.value)"><div style="display:flex;justify-content:space-between;font-size:11px;color:#9fc7e8"><span>军蓝</span><span>夜间</span><span>星云紫</span><span>翡翠绿</span><span>胭脂红</span><span>琥珀金</span></div></div><div style="margin-top:10px"><b>✈️ 电报故障推送</b><form method="post" action="/tg"><input name="token" placeholder="Bot Token" style="width:100%;margin:6px 0"><input name="chat" placeholder="Chat ID" style="width:100%;margin:6px 0"><button>保存电报推送</button></form><form method="post" action="/tgtest"><button>发送测试消息</button></form><div style="color:#9fc7e8;font-size:12px">故障/恢复时推送到电报，留空保存可关闭。</div></div>
+<div class="srv" id="setpanel" style="display:none;position:fixed;left:14px;bottom:66px;z-index:49;width:min(340px,calc(100vw - 28px));max-height:70vh;overflow:auto;line-height:1.6"><style>#setpanel button{padding:6px 10px;font-size:13px;margin:2px}#setpanel .row{margin:8px 0}#setpanel .lab{color:#9fc7e8;font-size:12px;display:block;margin-bottom:4px}</style><b>⚙️ 设置</b><div class="row"><span class="lab">字体大小 <span id="fontval"></span></span><input type="range" min="0.7" max="1.6" step="0.05" id="fontslider" style="width:100%" oninput="setFont(this.value)"><div style="display:flex;justify-content:space-between;font-size:11px;color:#9fc7e8"><span>超小</span><span>中</span><span>超大</span></div></div><div class="row"><span class="lab">皮肤颜色 <span id="skinval">军蓝</span></span><input type="range" min="0" max="5" step="1" id="skinslider" style="width:100%" oninput="setSkinIdx(this.value)"><div style="display:flex;justify-content:space-between;font-size:11px;color:#9fc7e8"><span>军蓝</span><span>夜间</span><span>星云紫</span><span>翡翠绿</span><span>胭脂红</span><span>琥珀金</span></div></div><div style="margin-top:10px"><b>🔑 修改管理员密码</b><form method="post" action="/changepassword"><input type="password" name="current" placeholder="当前密码" required style="width:100%;margin:6px 0"><input type="password" name="newpass" placeholder="新密码（至少4位）" required minlength="4" style="width:100%;margin:6px 0"><input type="password" name="confirm" placeholder="再输一次新密码" required style="width:100%;margin:6px 0"><button>修改密码</button></form><div style="color:#9fc7e8;font-size:12px">改后需用新密码重新登录。</div></div><div style="margin-top:10px"><b>✈️ 电报故障推送</b><form method="post" action="/tg"><input name="token" placeholder="Bot Token" style="width:100%;margin:6px 0"><input name="chat" placeholder="Chat ID" style="width:100%;margin:6px 0"><button>保存电报推送</button></form><form method="post" action="/tgtest"><button>发送测试消息</button></form><div style="color:#9fc7e8;font-size:12px">故障/恢复时推送到电报，留空保存可关闭。</div></div>
 <div style="margin-top:10px"><b>🗄️ MySQL 备份与恢复</b><div style="color:#9fc7e8;font-size:12px">配置 MYSQL_URL（或 MYSQL_HOST 等）后可用；未配置自动用本地文件。</div><form method="post" action="/mysql-backup"><button>⬆️ 一键备份到 MySQL</button></form><form method="post" action="/mysql-restore" onsubmit="return confirm('确定从 MySQL 恢复吗？当前数据会被覆盖')"><button>⬇️ 一键从 MySQL 恢复</button></form></div>
 <div style="margin-top:10px"><b>💾 数据备份</b> <a href="/backup" style="color:#7dd3fc">导出备份 JSON</a>
 <div style="margin:6px 0"><input type="file" id="impfile" accept=".json,application/json" style="width:100%"><button type="button" onclick="importFile()">📂 从本地文件恢复</button></div>
@@ -224,18 +225,18 @@ async function parseForm(req){
 const server=http.createServer(async(req,res)=>{
   try{
     const u=new URL(req.url,'http://localhost');
-    if(u.pathname==='/login'&&req.method==='GET')return send(res,200,loginPage());
+    if(u.pathname==='/login'&&req.method==='GET')return send(res,200,loginPage(u.searchParams.get('msg')||''));
     if(u.pathname==='/login'&&req.method==='POST'){
       const f=await parseForm(req);
-      if(f.get('password')===ADMIN_PASSWORD)
-        return send(res,302,'','text/plain',{Location:'/', 'Set-Cookie':`pm_auth=${ADMIN_PASSWORD}; Path=/; HttpOnly; Max-Age=2592000`});
+      if(f.get('password')===adminPassword())
+        return send(res,302,'','text/plain',{Location:'/', 'Set-Cookie':`pm_auth=${encodeURIComponent(adminPassword())}; Path=/; HttpOnly; Max-Age=2592000`});
       return send(res,401,'密码错误','text/plain;charset=utf-8');
     }
     if(u.pathname==='/logout')return send(res,302,'','text/plain',{Location:'/login','Set-Cookie':'pm_auth=; Path=/; Max-Age=0'});
     if(u.pathname==='/public'||u.pathname==='/status')return send(res,200,publicPage(store.monitors));
     if(u.pathname==='/backup'){
       if(!authed(req))return send(res,401,'请先登录','text/plain;charset=utf-8');
-      return send(res,200,JSON.stringify(store,null,2),'application/json',{'Content-Disposition':'attachment; filename="pymonitor-backup.json"'});
+      return send(res,200,JSON.stringify({...store,adminPassword:undefined},null,2),'application/json',{'Content-Disposition':'attachment; filename="pymonitor-backup.json"'});
     }
     if(u.pathname==='/webproxy'){
       if(!authed(req))return send(res,401,'请先登录后再用','text/plain;charset=utf-8');
@@ -270,6 +271,13 @@ const server=http.createServer(async(req,res)=>{
         if(url)store.monitors.push({name:String(f.get('name')||'监控'),url,type,group:String(f.get('group')||'默认分组'),codes:String(f.get('codes')||'200-399')});
         save(); runChecks();
       }
+      else if(u.pathname==='/changepassword'){
+        const cur=String(f.get('current')||''),np=String(f.get('newpass')||''),cf=String(f.get('confirm')||'');
+        if(cur!==adminPassword())msg='❌ 当前密码不对';
+        else if(np.length<4)msg='❌ 新密码至少4位';
+        else if(np!==cf)msg='❌ 两次新密码不一致';
+        else{store.adminPassword=np;save();return send(res,302,'','text/plain',{Location:'/login?msg='+encodeURIComponent('✅ 密码已修改，请用新密码重新登录'),'Set-Cookie':'pm_auth=; Path=/; Max-Age=0'});}
+      }
       else if(u.pathname==='/tg'){store.tg={token:String(f.get('token')||'').trim(),chat:String(f.get('chat')||'').trim()};save();}
       else if(u.pathname==='/tgtest'){
         const tk=store.tg.token||process.env.TG_TOKEN,ch=store.tg.chat||process.env.TG_CHAT;
@@ -280,7 +288,7 @@ const server=http.createServer(async(req,res)=>{
       else if(u.pathname==='/mysql-restore'){try{msg=await restoreFromMysql();runChecks();}catch(e){msg='❌ MySQL 恢复失败：'+String(e.message||e).slice(0,160);}}
       else if(u.pathname==='/restore'){
         try{let data=JSON.parse(String(f.get('data')||'[]'));
-          if(!Array.isArray(data)){store.groups=Array.isArray(data.groups)?data.groups:store.groups;store.tg=data.tg||store.tg;store.events=Array.isArray(data.events)?data.events:store.events;data=data.monitors||data.items||data.data||[];}
+          if(!Array.isArray(data)){store.groups=Array.isArray(data.groups)?data.groups:store.groups;store.tg=data.tg||store.tg;store.events=Array.isArray(data.events)?data.events:store.events;if(typeof data.adminPassword==='string'&&data.adminPassword)store.adminPassword=data.adminPassword;data=data.monitors||data.items||data.data||[];}
           data=sanitize(data.map(m=>({name:m.name||m.title||'监控',url:m.url||m.target||'',type:m.type||'https',group:m.group||m.group_name||'默认分组',codes:m.codes||m.expected_status_codes||'200-399'})));
           if(data.length){store.monitors=data;save();msg='✅ 恢复成功';}
         }catch(e){msg='❌ 恢复失败：文件格式不对';}
@@ -304,7 +312,7 @@ const server=http.createServer(async(req,res)=>{
 });
 server.listen(PORT,async()=>{
   console.log(`PyMonitor Node 版运行中 http://localhost:${PORT}`);
-  if(!process.env.ADMIN_PASSWORD)console.log('⚠️ 未设置 ADMIN_PASSWORD，默认密码 admin，请尽快设置环境变量');
+  if(!process.env.ADMIN_PASSWORD&&!store.adminPassword)console.log('⚠️ 未设置 ADMIN_PASSWORD，默认密码 admin，请尽快在设置里修改');
   // 本地无数据且配了 MySQL 时自动恢复
   if(!store.monitors.length&&mysqlConfig()){
     try{console.log(await restoreFromMysql());}catch(e){console.log('MySQL 自动恢复跳过：'+e.message);}
