@@ -29,23 +29,36 @@ function mysqlConfig(){
 function mysqlErr(e){
   const code=e&&e.code||'';let m=String(e&&e.message||e);
   m=m.replace(/mysql:\/\/[^\s'"]+/gi,'mysql://***').replace(/(password|pwd)=[^&\s]+/gi,'$1=***');
-  const hint={'ER_ACCESS_DENIED_ERROR':'账号或密码不对','ER_BAD_DB_ERROR':'数据库不存在，请先建库或改地址里的库名','ENOTFOUND':'主机名解析不了，检查主机地址','ECONNREFUSED':'连不上端口，检查主机/端口和远程访问是否开启','ETIMEDOUT':'连接超时，检查防火墙/远程访问','ECONNRESET':'连接被断开，可能需要 SSL，在地址后加 ?ssl=true','ER_NOT_SUPPORTED_AUTH_MODE':'认证方式不支持','HANDSHAKE_NO_SSL_SUPPORT':'服务器不支持 SSL，去掉 ssl 参数'}[code];
+  const hint={'ER_ACCESS_DENIED_ERROR':'账号或密码不对','ER_BAD_DB_ERROR':'数据库不存在，请先建库或改地址里的库名','ENOTFOUND':'主机名解析不了，检查主机地址','ECONNREFUSED':'连不上端口，检查主机/端口和远程访问是否开启','ETIMEDOUT':'连接超时，检查防火墙/远程访问','ECONNRESET':'连接被断开，可能需要 SSL','ER_SECURE_TRANSPORT_REQUIRED':'服务器要求 TLS 加密连接','ER_NOT_SUPPORTED_AUTH_MODE':'认证方式不支持','HANDSHAKE_NO_SSL_SUPPORT':'服务器不支持 SSL'}[code];
   return (hint?hint+'；':'')+(code?code+' ':'')+m.slice(0,200);
 }
 function parseMysqlUrl(raw){
   try{const u=new URL(raw);const q=u.searchParams;
     const cfg={host:u.hostname,port:+(u.port||3306),user:decodeURIComponent(u.username),password:decodeURIComponent(u.password),database:decodeURIComponent(u.pathname.replace(/^\//,'')),connectTimeout:10000};
     const ssl=(q.get('ssl')||q.get('ssl-mode')||q.get('sslmode')||'').toLowerCase();
-    if(['true','1','required','require','verify-ca','verify_identity'].includes(ssl))cfg.ssl={rejectUnauthorized:false};
+    // 默认启用 TLS（Enzonic 等远程库强制要求）；只有明确 ssl=false/disabled 才关闭
+    if(!['false','0','disabled','disable','off','none'].includes(ssl))cfg.ssl={rejectUnauthorized:false};
     if(!cfg.database)throw new Error('地址里没写数据库名，格式 mysql://账号:密码@主机:3306/数据库名');
     return cfg;
   }catch(e){if(/数据库名/.test(e.message))throw e;throw new Error('MySQL 地址格式不对，要 mysql://账号:密码@主机:3306/数据库名');}
 }
 async function mysqlConn(){
   let cfg=mysqlConfig(); if(!cfg)return null;
-  if(typeof cfg==='string')cfg=parseMysqlUrl(cfg); else cfg={...cfg,connectTimeout:10000};
+  if(typeof cfg==='string')cfg=parseMysqlUrl(cfg); else cfg={...cfg,connectTimeout:10000,ssl:cfg.ssl===false?undefined:(cfg.ssl||{rejectUnauthorized:false})};
   let mysql; try{mysql=require('mysql2/promise');}catch(e){throw new Error('未安装 mysql2，请先 npm install');}
-  let conn; try{conn=await mysql.createConnection(cfg);}catch(e){throw new Error(mysqlErr(e));}
+  let conn;
+  try{conn=await mysql.createConnection(cfg);}
+  catch(e){
+    const code=e&&e.code||'',msg=String(e&&e.message||e);
+    // 服务器强制 TLS 却没开：自动加 TLS 重试一次
+    if(!cfg.ssl&&(code==='ER_SECURE_TRANSPORT_REQUIRED'||/secure transport|ssl-mode=REQUIRED/i.test(msg))){
+      try{conn=await mysql.createConnection({...cfg,ssl:{rejectUnauthorized:false}});}catch(e2){throw new Error(mysqlErr(e2));}
+    // 服务器不支持 TLS（本地库）：去掉 TLS 重试一次
+    }else if(cfg.ssl&&(code==='HANDSHAKE_NO_SSL_SUPPORT'||/does not support ssl|ssl.*not supported/i.test(msg))){
+      const plain={...cfg};delete plain.ssl;
+      try{conn=await mysql.createConnection(plain);}catch(e2){throw new Error(mysqlErr(e2));}
+    }else throw new Error(mysqlErr(e));
+  }
   try{await conn.execute('CREATE TABLE IF NOT EXISTS pymonitor_backup(id BIGINT AUTO_INCREMENT PRIMARY KEY,data LONGTEXT NOT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)');}
   catch(e){await conn.end().catch(()=>{});throw new Error('建表失败（账号可能没建表权限）：'+mysqlErr(e));}
   return conn;
