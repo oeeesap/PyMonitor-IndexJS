@@ -1,0 +1,4 @@
+spec: v0.6
+name: pymonitor
+rootfs: ./Dockerfile
+cmd: ["/usr/local/bin/node", "index.js"]
