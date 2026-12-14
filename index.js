@@ -159,7 +159,11 @@ function page(list,admin,cf={},view='',groups=[],events=[],msg=''){
 .ring{width:96px;height:96px;flex:none;border-radius:50%;display:grid;place-items:center;background:conic-gradient(#38bdf8 ${rate}%,rgba(255,255,255,.12) 0);box-shadow:0 0 24px rgba(56,189,248,.5)}
 .ring div{width:74px;height:74px;border-radius:50%;background:#081a36;display:grid;place-items:center;text-align:center}.ring b{font-size:22px}.ring span{font-size:11px;color:#9fc7e8}
 .srv,.proxy{margin-top:14px;border-radius:18px;padding:18px;border:1px solid rgba(56,189,248,.45);background:radial-gradient(rgba(96,165,250,.3) 1.2px,transparent 1.3px),linear-gradient(135deg,rgba(14,42,80,.94),rgba(8,25,52,.96));background-size:22px 22px,100% 100%}
-.globe{font-size:30px;width:52px;height:52px;display:grid;place-items:center;border-radius:50%;background:radial-gradient(circle at 35% 30%,#38bdf8,#1d4ed8);animation:spin 6s linear infinite;flex:none}
+.globe{font-size:28px;width:56px;height:56px;display:grid;place-items:center;border-radius:50%;flex:none;position:relative;box-shadow:0 0 18px #38bdf866,inset 0 2px 8px #ffffff55;animation:bob 3s ease-in-out infinite}
+.globe::after{content:'';position:absolute;inset:-5px;border-radius:50%;border:2px dashed #7dd3fc88;animation:spin 9s linear infinite}
+.globe.srv-ico{background:radial-gradient(circle at 32% 28%,#6ee7b7,#0ea5e9 55%,#1d4ed8)}
+.globe.web-ico{background:radial-gradient(circle at 32% 28%,#f0abfc,#8b5cf6 55%,#2563eb);box-shadow:0 0 18px #a78bfa66,inset 0 2px 8px #ffffff55}
+.globe.web-ico::after{border-color:#c4b5fd88;animation-direction:reverse}
 form{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}input{padding:12px 14px;border-radius:12px;border:1px solid rgba(125,211,252,.5);background:rgba(2,12,28,.75);color:#eaf6ff;flex:1;min-width:140px}
 button{padding:12px 16px;border-radius:12px;border:0;background:#2563eb;color:#fff;cursor:pointer;font-weight:700}.del{background:transparent;color:#fb7185;padding:6px}
 .grid{display:grid;gap:14px;margin-top:16px}.mcard{background:rgba(10,28,56,.9);border:1px solid rgba(52,211,153,.45);border-radius:18px;padding:16px;box-shadow:0 0 18px rgba(16,185,129,.18)}
@@ -205,8 +209,8 @@ document.getElementById('q').addEventListener('input',e=>{const v=e.target.value
 </div>
 <section class="rate"><div class="ring"><div><div><b>${rate}%</b><br><span>在线率</span></div></div></div><div><h2 style="margin:0">整体在线率</h2><p style="color:#9fc7e8">${up} / ${list.length} 个服务在线</p></div><div id="weather" style="margin-left:auto;text-align:center"><div style="font-size:52px;animation:bob 2.2s ease-in-out infinite">🌤️</div><div style="color:#9fc7e8;font-size:12px">${flagImg(cf.country)} ${esc(cf.country||'')} ${esc(cf.city||'')} Weather</div></div></section>
 <script>fetch('https://api.open-meteo.com/v1/forecast?latitude=${cf.latitude||-33.86}&longitude=${cf.longitude||151.2}&current=temperature_2m,weather_code').then(r=>r.json()).then(d=>{const c=d.current||{};const icons={0:'☀️',1:'🌤️',2:'⛅',3:'☁️',45:'🌫️',51:'🌦️',61:'🌧️',71:'🌨️',80:'🌦️',95:'⛈️'};document.getElementById('weather').innerHTML='<div style="font-size:54px;animation:bob 2.2s ease-in-out infinite">'+(icons[c.weather_code]||'🌤️')+'</div><b>'+(c.temperature_2m??'-')+'°C</b><div style="color:#9fc7e8;font-size:12px">${flagImg(cf.country)} ${esc(cf.country||'')} ${esc(cf.city||'')}</div>';}).catch(()=>{});</script>
-<section class="srv"><div style="display:flex;gap:14px;align-items:center"><div class="globe">☁️</div><div><small style="color:#34d399">● NODE ONLINE · 当前服务器</small><h2 style="margin:4px 0">Node.js 服务器</h2><div style="color:#9fc7e8">${flagImg(cf.country)} ${esc(cf.country||'边缘节点')} ${esc(cf.city||'')} ${esc(cf.colo||'')}${cf.ip?` · IP ${esc(cf.ip)}`:''}</div></div></div></section>
-<section class="proxy"><div style="display:flex;gap:14px;align-items:center"><div class="globe">☁️</div><div><h2 style="margin:0">支持 Web 网络功能</h2><div style="color:#9fc7e8">通过本服务器访问网页 · 登录后可用</div></div></div>
+<section class="srv"><div style="display:flex;gap:14px;align-items:center"><div class="globe srv-ico">🖥️</div><div><small style="color:#34d399">● NODE ONLINE · 当前服务器</small><h2 style="margin:4px 0">Node.js 服务器</h2><div style="color:#9fc7e8">${flagImg(cf.country)} ${esc(cf.country||'边缘节点')} ${esc(cf.city||'')} ${esc(cf.colo||'')}${cf.ip?` · IP ${esc(cf.ip)}`:''}</div></div></div></section>
+<section class="proxy"><div style="display:flex;gap:14px;align-items:center"><div class="globe web-ico">🌐</div><div><h2 style="margin:0">支持 Web 网络功能</h2><div style="color:#9fc7e8">通过本服务器访问网页 · 登录后可用</div></div></div>
 <form id="pf" method="get" action="/webproxy"><input id="pu" name="url" placeholder="输入网址，如 example.com"><button>浏览 →</button></form>
 
 </section>
