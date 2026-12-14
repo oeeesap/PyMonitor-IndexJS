@@ -39,7 +39,10 @@ async function backupToMysql(){
 async function restoreFromMysql(){
   const conn=await mysqlConn();
   let raw;
-  if(!conn){raw=fs.readFileSync(BACKUP_FILE,'utf8');}
+  if(!conn){
+    if(!fs.existsSync(BACKUP_FILE))throw new Error('未配置 MySQL，也没有本地备份。请先点「一键备份」备份一次，或配置 MYSQL_URL 后再恢复。');
+    try{raw=fs.readFileSync(BACKUP_FILE,'utf8');}catch(e){throw new Error('本地备份读取失败，请重新备份一次，或配置 MYSQL_URL 后再恢复。');}
+  }
   else{try{const[rows]=await conn.execute('SELECT data FROM pymonitor_backup ORDER BY id DESC LIMIT 1');if(!rows.length)throw new Error('MySQL 里还没有备份');raw=rows[0].data;}finally{await conn.end().catch(()=>{});}}
   const d=JSON.parse(raw);
   store={monitors:sanitize(d.monitors||d),groups:Array.isArray(d.groups)?d.groups:[],tg:d.tg||{},events:Array.isArray(d.events)?d.events:[],adminPassword:typeof d.adminPassword==='string'&&d.adminPassword?d.adminPassword:store.adminPassword};
@@ -287,7 +290,7 @@ const server=http.createServer(async(req,res)=>{
         else{try{const r=await fetch(`https://api.telegram.org/bot${tk}/sendMessage`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:ch,text:'✅ PyMonitor 电报推送测试成功'})});const j=await r.json().catch(()=>({}));msg=j.ok?'✅ 测试消息已发出，去电报看看收到没。':`❌ 电报拒绝了：${j.description||('HTTP '+r.status)}`;}catch(e){msg='❌ 连不上电报接口：'+String(e.message||e).slice(0,120);}}
       }
       else if(u.pathname==='/mysql-backup'){try{msg=await backupToMysql();}catch(e){msg='❌ MySQL 备份失败：'+String(e.message||e).slice(0,160);}}
-      else if(u.pathname==='/mysql-restore'){try{msg=await restoreFromMysql();runChecks();}catch(e){msg='❌ MySQL 恢复失败：'+String(e.message||e).slice(0,160);}}
+      else if(u.pathname==='/mysql-restore'){try{msg=await restoreFromMysql();runChecks();}catch(e){const m=String(e.message||e);msg=/未配置 MySQL|本地备份|MySQL 里还没有备份/.test(m)?'❌ '+m:'❌ MySQL 恢复失败，请检查 MYSQL_URL 配置后再试。';}}
       else if(u.pathname==='/restore'){
         try{let data=JSON.parse(String(f.get('data')||'[]'));
           if(!Array.isArray(data)){store.groups=Array.isArray(data.groups)?data.groups:store.groups;store.tg=data.tg||store.tg;store.events=Array.isArray(data.events)?data.events:store.events;if(typeof data.adminPassword==='string'&&data.adminPassword)store.adminPassword=data.adminPassword;data=data.monitors||data.items||data.data||[];}
