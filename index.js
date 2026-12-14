@@ -26,11 +26,28 @@ function mysqlConfig(){
   if(process.env.MYSQL_HOST)return{host:process.env.MYSQL_HOST,port:+(process.env.MYSQL_PORT||3306),user:process.env.MYSQL_USER,password:process.env.MYSQL_PASSWORD,database:process.env.MYSQL_DATABASE};
   return null;
 }
+function mysqlErr(e){
+  const code=e&&e.code||'';let m=String(e&&e.message||e);
+  m=m.replace(/mysql:\/\/[^\s'"]+/gi,'mysql://***').replace(/(password|pwd)=[^&\s]+/gi,'$1=***');
+  const hint={'ER_ACCESS_DENIED_ERROR':'账号或密码不对','ER_BAD_DB_ERROR':'数据库不存在，请先建库或改地址里的库名','ENOTFOUND':'主机名解析不了，检查主机地址','ECONNREFUSED':'连不上端口，检查主机/端口和远程访问是否开启','ETIMEDOUT':'连接超时，检查防火墙/远程访问','ECONNRESET':'连接被断开，可能需要 SSL，在地址后加 ?ssl=true','ER_NOT_SUPPORTED_AUTH_MODE':'认证方式不支持','HANDSHAKE_NO_SSL_SUPPORT':'服务器不支持 SSL，去掉 ssl 参数'}[code];
+  return (hint?hint+'；':'')+(code?code+' ':'')+m.slice(0,200);
+}
+function parseMysqlUrl(raw){
+  try{const u=new URL(raw);const q=u.searchParams;
+    const cfg={host:u.hostname,port:+(u.port||3306),user:decodeURIComponent(u.username),password:decodeURIComponent(u.password),database:decodeURIComponent(u.pathname.replace(/^\//,'')),connectTimeout:10000};
+    const ssl=(q.get('ssl')||q.get('ssl-mode')||q.get('sslmode')||'').toLowerCase();
+    if(['true','1','required','require','verify-ca','verify_identity'].includes(ssl))cfg.ssl={rejectUnauthorized:false};
+    if(!cfg.database)throw new Error('地址里没写数据库名，格式 mysql://账号:密码@主机:3306/数据库名');
+    return cfg;
+  }catch(e){if(/数据库名/.test(e.message))throw e;throw new Error('MySQL 地址格式不对，要 mysql://账号:密码@主机:3306/数据库名');}
+}
 async function mysqlConn(){
-  const cfg=mysqlConfig(); if(!cfg)return null;
+  let cfg=mysqlConfig(); if(!cfg)return null;
+  if(typeof cfg==='string')cfg=parseMysqlUrl(cfg); else cfg={...cfg,connectTimeout:10000};
   let mysql; try{mysql=require('mysql2/promise');}catch(e){throw new Error('未安装 mysql2，请先 npm install');}
-  const conn=await mysql.createConnection(cfg);
-  await conn.execute('CREATE TABLE IF NOT EXISTS pymonitor_backup(id BIGINT AUTO_INCREMENT PRIMARY KEY,data LONGTEXT NOT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)');
+  let conn; try{conn=await mysql.createConnection(cfg);}catch(e){throw new Error(mysqlErr(e));}
+  try{await conn.execute('CREATE TABLE IF NOT EXISTS pymonitor_backup(id BIGINT AUTO_INCREMENT PRIMARY KEY,data LONGTEXT NOT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)');}
+  catch(e){await conn.end().catch(()=>{});throw new Error('建表失败（账号可能没建表权限）：'+mysqlErr(e));}
   return conn;
 }
 async function backupToMysql(){
@@ -47,7 +64,7 @@ async function restoreFromMysql(){
     if(!fs.existsSync(BACKUP_FILE))throw new Error('未配置 MySQL，也没有本地备份。请先点「一键备份」备份一次，或配置 MYSQL_URL 后再恢复。');
     try{raw=fs.readFileSync(BACKUP_FILE,'utf8');}catch(e){throw new Error('本地备份读取失败，请重新备份一次，或配置 MYSQL_URL 后再恢复。');}
   }
-  else{try{const[rows]=await conn.execute('SELECT data FROM pymonitor_backup ORDER BY id DESC LIMIT 1');if(!rows.length)throw new Error('MySQL 里还没有备份');raw=rows[0].data;}finally{await conn.end().catch(()=>{});}}
+  else{try{const[rows]=await conn.execute('SELECT data FROM pymonitor_backup ORDER BY id DESC LIMIT 1');if(!rows.length)throw new Error('MySQL 里还没有备份，请先点「一键备份到 MySQL」备份一次再恢复');raw=rows[0].data;}finally{await conn.end().catch(()=>{});}}
   const d=JSON.parse(raw);
   store={monitors:sanitize(d.monitors||d),groups:Array.isArray(d.groups)?d.groups:[],tg:d.tg||{},events:Array.isArray(d.events)?d.events:[],adminPassword:typeof d.adminPassword==='string'&&d.adminPassword?d.adminPassword:store.adminPassword,mysqlUrl:store.mysqlUrl};
   save(); return conn?'✅ 已从 MySQL 恢复':'✅ 已从本地 backup.json 恢复';
@@ -299,7 +316,7 @@ const server=http.createServer(async(req,res)=>{
       }
       else if(u.pathname==='/mysql-config'){const v=String(f.get('mysqlUrl')||'').trim();if(!/^mysql:\/\//i.test(v))msg='❌ 地址不对，要以 mysql:// 开头';else{store.mysqlUrl=v;save();msg='✅ MySQL 远程地址已保存，现在点一键备份';}}
       else if(u.pathname==='/mysql-backup'){try{msg=await backupToMysql();}catch(e){msg='❌ MySQL 备份失败：'+String(e.message||e).slice(0,160);}}
-      else if(u.pathname==='/mysql-restore'){try{msg=await restoreFromMysql();runChecks();}catch(e){const m=String(e.message||e);msg=/未配置 MySQL|本地备份|MySQL 里还没有备份/.test(m)?'❌ '+m:'❌ MySQL 恢复失败，请检查 MYSQL_URL 配置后再试。';}}
+      else if(u.pathname==='/mysql-restore'){try{msg=await restoreFromMysql();runChecks();}catch(e){const m=String(e.message||e);msg='❌ MySQL 恢复失败：'+m.slice(0,240);}}
       else if(u.pathname==='/restore'){
         try{let data=JSON.parse(String(f.get('data')||'[]'));
           if(!Array.isArray(data)){store.groups=Array.isArray(data.groups)?data.groups:store.groups;store.tg=data.tg||store.tg;store.events=Array.isArray(data.events)?data.events:store.events;if(typeof data.adminPassword==='string'&&data.adminPassword)store.adminPassword=data.adminPassword;data=data.monitors||data.items||data.data||[];}
