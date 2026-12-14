@@ -109,8 +109,8 @@ async function runChecks(){
 function authed(req){return (req.headers.cookie||'').includes('pm_auth='+encodeURIComponent(adminPassword()));}
 // 服务器真实位置/天气（ip-api 定位本机出口 IP，缓存1小时）
 let srvInfo={country:'',city:'',colo:'Node.js',latitude:0,longitude:0,ip:''},srvAt=0;
-// countryCode（如 US/CN）→ 国旗 emoji（区域指示符），非法代码返回 🌐
-function flagEmoji(code){const c=String(code||'').trim().toUpperCase();if(!/^[A-Z]{2}$/.test(c))return '🌐';return String.fromCodePoint(...[...c].map(ch=>0x1F1E6+ch.charCodeAt(0)-65));}
+// countryCode（如 US/CN）→ 国旗图片（flagcdn，手机也能显示），非法代码返回 🌐
+function flagImg(code){const c=String(code||'').trim().toLowerCase();if(!/^[a-z]{2}$/.test(c))return '🌐';return `<img src="https://flagcdn.com/w40/${c}.png" alt="${c.toUpperCase()}" style="width:20px;height:auto;border-radius:3px;vertical-align:-3px;box-shadow:0 1px 4px rgba(0,0,0,.4)">`;}
 async function serverInfo(){
   if(Date.now()-srvAt<3600e3)return srvInfo; srvAt=Date.now();
   try{const r=await fetch('http://ip-api.com/json/',{signal:AbortSignal.timeout(5000)});const d=await r.json();
@@ -203,9 +203,9 @@ document.getElementById('q').addEventListener('input',e=>{const v=e.target.value
 <div class="stat s-offline"><div class="sico g3">🔥</div><div><small>离线服务</small><b>${down}</b><small>需要关注</small></div></div>
 <div class="stat s-lat"><div class="sico g4">🚀</div><div><small>平均响应</small><b>${avg} ms</b><small>在线项目平均值</small></div></div>
 </div>
-<section class="rate"><div class="ring"><div><div><b>${rate}%</b><br><span>在线率</span></div></div></div><div><h2 style="margin:0">整体在线率</h2><p style="color:#9fc7e8">${up} / ${list.length} 个服务在线</p></div><div id="weather" style="margin-left:auto;text-align:center"><div style="font-size:52px;animation:bob 2.2s ease-in-out infinite">🌤️</div><div style="color:#9fc7e8;font-size:12px">${flagEmoji(cf.country)} ${esc(cf.country||'')} ${esc(cf.city||'')} Weather</div></div></section>
-<script>fetch('https://api.open-meteo.com/v1/forecast?latitude=${cf.latitude||-33.86}&longitude=${cf.longitude||151.2}&current=temperature_2m,weather_code').then(r=>r.json()).then(d=>{const c=d.current||{};const icons={0:'☀️',1:'🌤️',2:'⛅',3:'☁️',45:'🌫️',51:'🌦️',61:'🌧️',71:'🌨️',80:'🌦️',95:'⛈️'};document.getElementById('weather').innerHTML='<div style="font-size:54px;animation:bob 2.2s ease-in-out infinite">'+(icons[c.weather_code]||'🌤️')+'</div><b>'+(c.temperature_2m??'-')+'°C</b><div style="color:#9fc7e8;font-size:12px">${flagEmoji(cf.country)} ${esc(cf.country||'')} ${esc(cf.city||'')}</div>';}).catch(()=>{});</script>
-<section class="srv"><div style="display:flex;gap:14px;align-items:center"><div class="globe">☁️</div><div><small style="color:#34d399">● NODE ONLINE · 当前服务器</small><h2 style="margin:4px 0">Node.js 服务器</h2><div style="color:#9fc7e8">${flagEmoji(cf.country)} ${esc(cf.country||'边缘节点')} ${esc(cf.city||'')} ${esc(cf.colo||'')}${cf.ip?` · IP ${esc(cf.ip)}`:''}</div></div></div></section>
+<section class="rate"><div class="ring"><div><div><b>${rate}%</b><br><span>在线率</span></div></div></div><div><h2 style="margin:0">整体在线率</h2><p style="color:#9fc7e8">${up} / ${list.length} 个服务在线</p></div><div id="weather" style="margin-left:auto;text-align:center"><div style="font-size:52px;animation:bob 2.2s ease-in-out infinite">🌤️</div><div style="color:#9fc7e8;font-size:12px">${flagImg(cf.country)} ${esc(cf.country||'')} ${esc(cf.city||'')} Weather</div></div></section>
+<script>fetch('https://api.open-meteo.com/v1/forecast?latitude=${cf.latitude||-33.86}&longitude=${cf.longitude||151.2}&current=temperature_2m,weather_code').then(r=>r.json()).then(d=>{const c=d.current||{};const icons={0:'☀️',1:'🌤️',2:'⛅',3:'☁️',45:'🌫️',51:'🌦️',61:'🌧️',71:'🌨️',80:'🌦️',95:'⛈️'};document.getElementById('weather').innerHTML='<div style="font-size:54px;animation:bob 2.2s ease-in-out infinite">'+(icons[c.weather_code]||'🌤️')+'</div><b>'+(c.temperature_2m??'-')+'°C</b><div style="color:#9fc7e8;font-size:12px">${flagImg(cf.country)} ${esc(cf.country||'')} ${esc(cf.city||'')}</div>';}).catch(()=>{});</script>
+<section class="srv"><div style="display:flex;gap:14px;align-items:center"><div class="globe">☁️</div><div><small style="color:#34d399">● NODE ONLINE · 当前服务器</small><h2 style="margin:4px 0">Node.js 服务器</h2><div style="color:#9fc7e8">${flagImg(cf.country)} ${esc(cf.country||'边缘节点')} ${esc(cf.city||'')} ${esc(cf.colo||'')}${cf.ip?` · IP ${esc(cf.ip)}`:''}</div></div></div></section>
 <section class="proxy"><div style="display:flex;gap:14px;align-items:center"><div class="globe">☁️</div><div><h2 style="margin:0">支持 Web 网络功能</h2><div style="color:#9fc7e8">通过本服务器访问网页 · 登录后可用</div></div></div>
 <form id="pf" method="get" action="/webproxy"><input id="pu" name="url" placeholder="输入网址，如 example.com"><button>浏览 →</button></form>
 
