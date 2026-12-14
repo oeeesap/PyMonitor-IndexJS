@@ -32,33 +32,56 @@ function mysqlErr(e){
   const hint={'ER_ACCESS_DENIED_ERROR':'账号或密码不对','ER_BAD_DB_ERROR':'数据库不存在，请先建库或改地址里的库名','ENOTFOUND':'主机名解析不了，检查主机地址','ECONNREFUSED':'连不上端口，检查主机/端口和远程访问是否开启','ETIMEDOUT':'连接超时，检查防火墙/远程访问','ECONNRESET':'连接被断开，可能需要 SSL','ER_SECURE_TRANSPORT_REQUIRED':'服务器要求 TLS 加密连接','ER_NOT_SUPPORTED_AUTH_MODE':'认证方式不支持','HANDSHAKE_NO_SSL_SUPPORT':'服务器不支持 SSL'}[code];
   return (hint?hint+'；':'')+(code?code+' ':'')+m.slice(0,200);
 }
-function parseMysqlUrl(raw){
-  try{const u=new URL(raw);const q=u.searchParams;
-    const cfg={host:u.hostname,port:+(u.port||3306),user:decodeURIComponent(u.username),password:decodeURIComponent(u.password),database:decodeURIComponent(u.pathname.replace(/^\//,'')),connectTimeout:10000};
-    const ssl=(q.get('ssl')||q.get('ssl-mode')||q.get('sslmode')||'').toLowerCase();
-    // 默认启用 TLS（Enzonic 等远程库强制要求）；只有明确 ssl=false/disabled 才关闭
-    if(!['false','0','disabled','disable','off','none'].includes(ssl))cfg.ssl={rejectUnauthorized:false};
+function sslModeOf(v){
+  const x=String(v??'').trim().toLowerCase();
+  if(['false','0','disabled','disable','off','none','no'].includes(x))return 'disabled';
+  if(['true','1','required','require','verify-ca','verify_ca','verify_identity','verify-identity','yes'].includes(x))return 'required';
+  return 'auto'; // preferred/未写：先 TLS，失败自动非 TLS
+}
+function parseMysqlUrl(rawIn){
+  let raw=String(rawIn||'').trim().replace(/^["']|["';]$/g,'');
+  try{
+    // key=value 格式：Server=h;Port=3306;Database=db;Uid=u;Pwd=p;SslMode=Required
+    if(!raw.includes('://')&&/;/.test(raw)&&/=/.test(raw)){
+      const kv={};for(const part of raw.split(';')){const i=part.indexOf('=');if(i>0)kv[part.slice(0,i).trim().toLowerCase()]=part.slice(i+1).trim();}
+      const cfg={host:kv.server||kv.host||kv.hostname,port:+(kv.port||3306),user:kv.uid||kv.user||kv.username||kv['user id'],password:kv.pwd||kv.password||'',database:kv.database||kv.db||kv['initial catalog'],connectTimeout:10000,_sslMode:sslModeOf(kv.sslmode||kv.ssl||kv['ssl mode'])};
+      if(!cfg.host||!cfg.database)throw new Error('地址里没写主机或数据库名');
+      return cfg;
+    }
+    raw=raw.replace(/^jdbc:/i,'').replace(/^(mysql2|mariadb|mysql\+[a-z]+):\/\//i,'mysql://');
+    if(!raw.includes('://'))raw='mysql://'+raw;
+    const u=new URL(raw),q=u.searchParams;
+    const cfg={host:u.hostname,port:+(u.port||q.get('port')||3306),
+      user:decodeURIComponent(u.username||q.get('user')||q.get('username')||''),
+      password:decodeURIComponent(u.password||q.get('password')||q.get('pwd')||''),
+      database:decodeURIComponent(u.pathname.replace(/^\//,'')||q.get('database')||q.get('db')||''),
+      connectTimeout:10000,
+      _sslMode:sslModeOf(q.get('ssl')||q.get('ssl-mode')||q.get('sslmode')||q.get('sslMode')||process.env.MYSQL_SSL||'')};
+    if(!cfg.host)throw new Error('地址里没写主机');
     if(!cfg.database)throw new Error('地址里没写数据库名，格式 mysql://账号:密码@主机:3306/数据库名');
     return cfg;
-  }catch(e){if(/数据库名/.test(e.message))throw e;throw new Error('MySQL 地址格式不对，要 mysql://账号:密码@主机:3306/数据库名');}
+  }catch(e){if(/数据库名|主机/.test(e.message))throw e;throw new Error('MySQL 地址格式不对，要 mysql://账号:密码@主机:3306/数据库名');}
 }
 async function mysqlConn(){
   let cfg=mysqlConfig(); if(!cfg)return null;
-  if(typeof cfg==='string')cfg=parseMysqlUrl(cfg); else cfg={...cfg,connectTimeout:10000,ssl:cfg.ssl===false?undefined:(cfg.ssl||{rejectUnauthorized:false})};
+  if(typeof cfg==='string')cfg=parseMysqlUrl(cfg);
+  else cfg={...cfg,connectTimeout:10000,_sslMode:cfg.ssl===false?'disabled':sslModeOf(process.env.MYSQL_SSL||'')};
   let mysql; try{mysql=require('mysql2/promise');}catch(e){throw new Error('未安装 mysql2，请先 npm install');}
-  let conn;
-  try{conn=await mysql.createConnection(cfg);}
-  catch(e){
-    const code=e&&e.code||'',msg=String(e&&e.message||e);
-    // 服务器强制 TLS 却没开：自动加 TLS 重试一次
-    if(!cfg.ssl&&(code==='ER_SECURE_TRANSPORT_REQUIRED'||/secure transport|ssl-mode=REQUIRED/i.test(msg))){
-      try{conn=await mysql.createConnection({...cfg,ssl:{rejectUnauthorized:false}});}catch(e2){throw new Error(mysqlErr(e2));}
-    // 服务器不支持 TLS（本地库）：去掉 TLS 重试一次
-    }else if(cfg.ssl&&(code==='HANDSHAKE_NO_SSL_SUPPORT'||/does not support ssl|ssl.*not supported/i.test(msg))){
-      const plain={...cfg};delete plain.ssl;
-      try{conn=await mysql.createConnection(plain);}catch(e2){throw new Error(mysqlErr(e2));}
-    }else throw new Error(mysqlErr(e));
+  const mode=cfg._sslMode||'auto';const base={...cfg};delete base._sslMode;delete base.ssl;
+  const tls={...base,ssl:{rejectUnauthorized:false}},plain={...base};
+  const attempts=mode==='required'?[tls]:mode==='disabled'?[plain]:[tls,plain];
+  let conn,lastErr;
+  for(let i=0;i<attempts.length;i++){
+    try{conn=await mysql.createConnection(attempts[i]);break;}
+    catch(e){
+      lastErr=e;const code=e&&e.code||'',msg=String(e&&e.message||e);
+      // 账号/库名/主机错误重试另一种加密方式也没用，直接报
+      if(['ER_ACCESS_DENIED_ERROR','ER_BAD_DB_ERROR','ENOTFOUND','ER_NOT_SUPPORTED_AUTH_MODE'].includes(code))break;
+      // 只有传输/握手类错误才换 TLS/非 TLS 重试
+      if(i+1<attempts.length&&!/ssl|tls|secure transport|handshake|ECONNRESET|PROTOCOL|packet|certificate/i.test(code+' '+msg))break;
+    }
   }
+  if(!conn)throw new Error(mysqlErr(lastErr));
   try{await conn.execute('CREATE TABLE IF NOT EXISTS pymonitor_backup(id BIGINT AUTO_INCREMENT PRIMARY KEY,data LONGTEXT NOT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)');}
   catch(e){await conn.end().catch(()=>{});throw new Error('建表失败（账号可能没建表权限）：'+mysqlErr(e));}
   return conn;
@@ -327,7 +350,7 @@ const server=http.createServer(async(req,res)=>{
         if(!tk||!ch)msg='❌ 还没保存 Bot Token / Chat ID，先在设置里填好保存，再点测试。';
         else{try{const r=await fetch(`https://api.telegram.org/bot${tk}/sendMessage`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:ch,text:'✅ PyMonitor 电报推送测试成功'})});const j=await r.json().catch(()=>({}));msg=j.ok?'✅ 测试消息已发出，去电报看看收到没。':`❌ 电报拒绝了：${j.description||('HTTP '+r.status)}`;}catch(e){msg='❌ 连不上电报接口：'+String(e.message||e).slice(0,120);}}
       }
-      else if(u.pathname==='/mysql-config'){const v=String(f.get('mysqlUrl')||'').trim();if(!/^mysql:\/\//i.test(v))msg='❌ 地址不对，要以 mysql:// 开头';else{store.mysqlUrl=v;save();msg='✅ MySQL 远程地址已保存，现在点一键备份';}}
+      else if(u.pathname==='/mysql-config'){const v=String(f.get('mysqlUrl')||'').trim();try{parseMysqlUrl(v);}catch(e){msg='❌ '+e.message;}if(!msg){store.mysqlUrl=v;save();msg='✅ MySQL 远程地址已保存，现在点一键备份';}}
       else if(u.pathname==='/mysql-backup'){try{msg=await backupToMysql();}catch(e){msg='❌ MySQL 备份失败：'+String(e.message||e).slice(0,160);}}
       else if(u.pathname==='/mysql-restore'){try{msg=await restoreFromMysql();runChecks();}catch(e){const m=String(e.message||e);msg='❌ MySQL 恢复失败：'+m.slice(0,240);}}
       else if(u.pathname==='/restore'){
