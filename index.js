@@ -152,30 +152,59 @@ async function mysqlTableExists(conn,name){
   const[rows]=await conn.query('SHOW TABLES LIKE ?',[name]);
   return rows.length>0;
 }
-async function restoreFromMysql(){
+async function collectMysqlBackups(conn){
+  const candidates=[];
+  if(await mysqlTableExists(conn,'pymonitor_backup')){
+    const[rows]=await conn.execute('SELECT id,data,created_at FROM pymonitor_backup ORDER BY id DESC LIMIT 100');
+    for(const r of rows){
+      let count=0;try{count=normalizeRestored(parseJsonValue(r.data)).monitors.length;}catch(e){}
+      candidates.push({kind:'new',key:'new:'+r.id,id:r.id,at:new Date(r.created_at).getTime()||0,count,data:r.data});
+    }
+  }
+  if(await mysqlTableExists(conn,'pymonitor_backup_sets')&&await mysqlTableExists(conn,'pymonitor_backup_rows')){
+    const[cols]=await conn.query('SHOW COLUMNS FROM pymonitor_backup_sets');
+    const hasStatus=cols.some(c=>(c.Field||c.field)==='status');
+    const hasCounts=cols.some(c=>(c.Field||c.field)==='row_counts');
+    const[sets]=await conn.execute(`SELECT backup_id,created_at${hasCounts?',row_counts':''} FROM pymonitor_backup_sets${hasStatus?" WHERE status='completed'":''} ORDER BY created_at DESC LIMIT 100`);
+    let countMap={};
+    try{const[cs]=await conn.execute("SELECT backup_id,COUNT(*) AS c FROM pymonitor_backup_rows WHERE table_name='monitors' GROUP BY backup_id");
+      for(const r of cs)countMap[String(r.backup_id)]=Number(r.c)||0;}catch(e){}
+    for(const r of sets){
+      let count=countMap[String(r.backup_id)];
+      if(count===undefined&&hasCounts){try{count=Number((parseJsonValue(r.row_counts)||{}).monitors)||0;}catch(e){count=0;}}
+      candidates.push({kind:'legacy',key:'legacy:'+r.backup_id,backupId:r.backup_id,at:(Number(r.created_at)||0)*1000,count:count||0});
+    }
+  }
+  candidates.sort((a,b)=>b.at-a.at);
+  return candidates;
+}
+async function listMysqlBackups(){
+  const conn=await mysqlConn(false);
+  if(!conn)throw new Error('未配置 MySQL，请先保存远程 MySQL 地址');
+  try{
+    const list=await collectMysqlBackups(conn);
+    return list.slice(0,10).map(c=>({key:c.key,kind:c.kind,at:c.at,count:c.count,
+      label:(c.kind==='legacy'?'原版备份':'新版备份')+' · '+(c.at?new Date(c.at).toLocaleString('zh-CN'):'时间未知')+' · '+c.count+' 个监控'}));
+  }finally{await conn.end().catch(()=>{});}
+}
+async function restoreFromMysql(selectedKey){
   const conn=await mysqlConn(false);
   let restored=null,source='';
   if(!conn){
+    if(selectedKey)throw new Error('未配置 MySQL，请先保存远程 MySQL 地址');
     if(!fs.existsSync(BACKUP_FILE))throw new Error('未配置 MySQL，也没有本地备份。请先点「一键备份」备份一次，或配置 MYSQL_URL 后再恢复。');
     let raw;try{raw=fs.readFileSync(BACKUP_FILE,'utf8');}catch(e){throw new Error('本地备份读取失败，请重新备份一次，或配置 MYSQL_URL 后再恢复。');}
     restored=normalizeRestored(parseJsonValue(raw));source='本地 backup.json';
   }else{
     try{
-      // 新版单表 pymonitor_backup 与原版 sets/rows 两套都认，按时间合并候选；
-      // 优先最近一份“有监控数据”的，避免刚备份的空数据盖掉以前的原版备份。
-      const candidates=[];
-      if(await mysqlTableExists(conn,'pymonitor_backup')){
-        const[rows]=await conn.execute('SELECT id,data,created_at FROM pymonitor_backup ORDER BY id DESC LIMIT 20');
-        for(const r of rows)candidates.push({kind:'new',at:new Date(r.created_at).getTime()||0,data:r.data});
-      }
-      if(await mysqlTableExists(conn,'pymonitor_backup_sets')&&await mysqlTableExists(conn,'pymonitor_backup_rows')){
-        const[cols]=await conn.query('SHOW COLUMNS FROM pymonitor_backup_sets');
-        const hasStatus=cols.some(c=>(c.Field||c.field)==='status');
-        const[sets]=await conn.execute(`SELECT backup_id,created_at FROM pymonitor_backup_sets${hasStatus?" WHERE status='completed'":''} ORDER BY created_at DESC LIMIT 20`);
-        for(const r of sets)candidates.push({kind:'legacy',at:(Number(r.created_at)||0)*1000,backupId:r.backup_id});
+      // 新版单表 pymonitor_backup 与原版 sets/rows 两套都认；
+      // 指定 selectedKey 时只恢复选中的那条；未指定时优先最近一份“有监控数据”的。
+      let candidates=await collectMysqlBackups(conn);
+      if(selectedKey){
+        candidates=candidates.filter(c=>c.key===String(selectedKey));
+        if(!candidates.length)throw new Error('选中的备份不存在了，请重新打开备份列表再选');
       }
       if(!candidates.length)throw new Error('MySQL 里还没有备份（新版和原版备份表都没有），请先点「一键备份到 MySQL」备份一次再恢复');
-      candidates.sort((a,b)=>b.at-a.at);
       let fallback=null,lastErr=null;
       for(const c of candidates){
         try{
@@ -185,16 +214,17 @@ async function restoreFromMysql(){
             const[rows]=await conn.execute('SELECT table_name,row_no,payload FROM pymonitor_backup_rows WHERE backup_id=? ORDER BY table_name,row_no',[c.backupId]);
             const tables={};
             for(const r of rows){
-              if(['checks','region_checks'].includes(r.table_name))continue; // 原版历史检测表不恢复
+              if(['checks','region_checks'].includes(r.table_name))continue;
               (tables[r.table_name]=tables[r.table_name]||[]).push(parseJsonValue(r.payload));
             }
             data=tables;
           }
           const value=normalizeRestored(data);
-          const label=(c.kind==='legacy'?'原版 MySQL 备份':'MySQL 备份')+(c.at?'（'+new Date(c.at).toLocaleString('zh-CN')+'）':'');
+          const label=(c.kind==='legacy'?'原版 MySQL 备份':'MySQL 备份')+(c.at?'（'+new Date(c.at).toLocaleString('zh-CN')+'，'+value.monitors.length+' 个监控）':'');
+          if(selectedKey){restored=value;source=label;break;}
           if(value.monitors.length){restored=value;source=label;break;}
           if(!fallback)fallback={value,label};
-        }catch(e){lastErr=e;}
+        }catch(e){lastErr=e;if(selectedKey)throw e;}
       }
       if(!restored&&fallback){restored=fallback.value;source=fallback.label;}
       if(!restored)throw new Error('MySQL 备份读取失败：'+mysqlErr(lastErr||new Error('备份内容为空')));
@@ -343,7 +373,7 @@ ${admin?`<form method="post" action="/add"><input name="name" placeholder="名�
 :``}
 <div id="setbtn" style="position:fixed;left:14px;bottom:14px;z-index:50"><button type="button" style="border-radius:999px;box-shadow:0 0 18px rgba(56,189,248,.6)" onclick="const e=document.getElementById('setpanel');e.style.display=e.style.display==='none'?'block':'none'">⚙️ 设置</button></div>
 <div class="srv" id="setpanel" style="display:none;position:fixed;left:14px;bottom:66px;z-index:49;width:min(340px,calc(100vw - 28px));max-height:70vh;overflow:auto;line-height:1.6"><style>#setpanel button{padding:6px 10px;font-size:13px;margin:2px}#setpanel .row{margin:8px 0}#setpanel .lab{color:#9fc7e8;font-size:12px;display:block;margin-bottom:4px}</style><b>⚙️ 设置</b><div class="row"><span class="lab">字体大小 <span id="fontval"></span></span><input type="range" min="0.7" max="1.6" step="0.05" id="fontslider" style="width:100%" oninput="setFont(this.value)"><div style="display:flex;justify-content:space-between;font-size:11px;color:#9fc7e8"><span>超小</span><span>中</span><span>超大</span></div></div><div class="row"><span class="lab">皮肤颜色 <span id="skinval">军蓝</span></span><input type="range" min="0" max="5" step="1" id="skinslider" style="width:100%" oninput="setSkinIdx(this.value)"><div style="display:flex;justify-content:space-between;font-size:11px;color:#9fc7e8"><span>军蓝</span><span>夜间</span><span>星云紫</span><span>翡翠绿</span><span>胭脂红</span><span>琥珀金</span></div></div><div style="margin-top:10px"><b>🔑 修改管理员密码</b><form method="post" action="/changepassword"><input type="password" name="current" placeholder="当前密码" required style="width:100%;margin:6px 0"><input type="password" name="newpass" placeholder="新密码（至少4位）" required minlength="4" style="width:100%;margin:6px 0"><input type="password" name="confirm" placeholder="再输一次新密码" required style="width:100%;margin:6px 0"><button>修改密码</button></form><div style="color:#9fc7e8;font-size:12px">改后需用新密码重新登录。</div></div><div style="margin-top:10px"><b>✈️ 电报故障推送</b><form method="post" action="/tg"><input name="token" placeholder="Bot Token" style="width:100%;margin:6px 0"><input name="chat" placeholder="Chat ID" style="width:100%;margin:6px 0"><button>保存电报推送</button></form><form method="post" action="/tgtest"><button>发送测试消息</button></form><div style="color:#9fc7e8;font-size:12px">故障/恢复时推送到电报，留空保存可关闭。</div></div>
-<div style="margin-top:10px"><b>🗄️ MySQL 远程备份与恢复</b><div style="color:#9fc7e8;font-size:12px">${store.mysqlUrl?'✅ 已保存远程 MySQL 地址':'还没填远程 MySQL 地址，填好保存后就能远程备份'}<br>格式：mysql://账号:密码@主机:3306/数据库名</div><form method="post" action="/mysql-config"><input type="password" name="mysqlUrl" placeholder="粘贴 MYSQL_URL 远程地址" autocomplete="off" style="width:100%;margin:6px 0"><button type="submit" onclick="this.textContent='保存中…'">💾 保存 MySQL 地址</button></form><form method="post" action="/mysql-backup"><button type="submit" onclick="this.textContent='备份中…'">⬆️ 一键备份到 MySQL</button></form><form method="post" action="/mysql-restore" onsubmit="return confirm('确定从 MySQL 恢复吗？当前数据会被覆盖')"><button type="submit" onclick="this.textContent='恢复中…'">⬇️ 一键从 MySQL 恢复</button></form></div>
+<div style="margin-top:10px"><b>🗄️ MySQL 远程备份与恢复</b><div style="color:#9fc7e8;font-size:12px">${store.mysqlUrl?'✅ 已保存远程 MySQL 地址':'还没填远程 MySQL 地址，填好保存后就能远程备份'}<br>格式：mysql://账号:密码@主机:3306/数据库名</div><form method="post" action="/mysql-config"><input type="password" name="mysqlUrl" placeholder="粘贴 MYSQL_URL 远程地址" autocomplete="off" style="width:100%;margin:6px 0"><button type="submit" onclick="this.textContent='保存中…'">💾 保存 MySQL 地址</button></form><form method="post" action="/mysql-backup"><button type="submit" onclick="this.textContent='备份中…'">⬆️ 一键备份到 MySQL</button></form><form method="post" action="/mysql-restore" onsubmit="return confirm('确定恢复最近一份有数据的备份吗？当前数据会被覆盖')"><button type="submit" onclick="this.textContent='恢复中…'">⬇️ 恢复最近一份有数据的备份</button></form><div style="margin-top:6px"><button type="button" onclick="loadBackups(this)">📋 查看最近10条备份，选择恢复</button><div id="backuplist" style="margin-top:6px"></div></div><script>async function loadBackups(btn){const box=document.getElementById('backuplist');btn.textContent='加载中…';box.innerHTML='';try{const r=await fetch('/mysql-backups');const j=await r.json();if(!r.ok)throw new Error(j.error||'加载失败');if(!j.backups.length){box.innerHTML='<div style="color:#9fc7e8;font-size:12px">MySQL 里还没有备份</div>';return}box.innerHTML=j.backups.map(b=>'<form method="post" action="/mysql-restore" onsubmit="return confirm(\'确定恢复这一条吗？当前数据会被覆盖\')" style="display:flex;gap:6px;align-items:center;margin:6px 0;padding:8px;border:1px solid rgba(125,211,252,.35);border-radius:10px"><input type="hidden" name="backupKey" value="'+b.key.replace(/"/g,'&quot;')+'"><span style="flex:1;font-size:12px">'+b.label.replace(/</g,'&lt;')+'</span><button type="submit" onclick="this.textContent=\'恢复中…\'">恢复这条</button></form>').join('')}catch(e){box.innerHTML='<div style="color:#fda4af;font-size:12px">❌ '+String(e.message||e).replace(/</g,'&lt;')+'</div>'}finally{btn.textContent='📋 查看最近10条备份，选择恢复'}}</script></div>
 <div style="margin-top:10px"><b>💾 数据备份</b> <a href="/backup" style="color:#7dd3fc">导出备份 JSON</a>
 <div style="margin:6px 0"><input type="file" id="impfile" accept=".json,application/json" style="width:100%"><button type="button" onclick="importFile()">📂 从本地文件恢复</button></div>
 <script>async function importFile(){const f=document.getElementById('impfile').files[0];if(!f){alert('先选备份文件');return}const t=await f.text();const fd=new FormData();fd.append('data',t);const r=await fetch('/restore',{method:'POST',body:fd});alert(r.ok?'恢复成功':'恢复失败');location.reload()}</script>
@@ -399,6 +429,11 @@ const server=http.createServer(async(req,res)=>{
     }
     if(u.pathname==='/logout')return send(res,302,'','text/plain',{Location:'/login','Set-Cookie':'pm_auth=; Path=/; Max-Age=0'});
     if(u.pathname==='/public'||u.pathname==='/status')return send(res,200,publicPage(store.monitors));
+    if(u.pathname==='/mysql-backups'){
+      if(!authed(req))return send(res,401,JSON.stringify({error:'请先登录'}),'application/json;charset=utf-8');
+      try{return send(res,200,JSON.stringify({backups:await listMysqlBackups()}),'application/json;charset=utf-8');}
+      catch(e){return send(res,500,JSON.stringify({error:String(e.message||e).slice(0,240)}),'application/json;charset=utf-8');}
+    }
     if(u.pathname==='/backup'){
       if(!authed(req))return send(res,401,'请先登录','text/plain;charset=utf-8');
       return send(res,200,JSON.stringify({...store,adminPassword:undefined,mysqlUrl:undefined},null,2),'application/json',{'Content-Disposition':'attachment; filename="pymonitor-backup.json"'});
@@ -451,7 +486,7 @@ const server=http.createServer(async(req,res)=>{
       }
       else if(u.pathname==='/mysql-config'){const v=String(f.get('mysqlUrl')||'').trim();try{parseMysqlUrl(v);}catch(e){msg='❌ '+e.message;}if(!msg){store.mysqlUrl=v;save();msg='✅ MySQL 远程地址已保存，现在点一键备份';}}
       else if(u.pathname==='/mysql-backup'){try{msg=await backupToMysql();}catch(e){msg='❌ MySQL 备份失败：'+String(e.message||e).slice(0,160);}}
-      else if(u.pathname==='/mysql-restore'){try{msg=await restoreFromMysql();runChecks();}catch(e){const m=String(e.message||e);msg='❌ MySQL 恢复失败：'+m.slice(0,240);}}
+      else if(u.pathname==='/mysql-restore'){try{msg=await restoreFromMysql(String(f.get('backupKey')||'')||undefined);runChecks();}catch(e){const m=String(e.message||e);msg='❌ MySQL 恢复失败：'+m.slice(0,240);}}
       else if(u.pathname==='/restore'){
         try{const value=normalizeRestored(JSON.parse(String(f.get('data')||'[]')));
           if(value.monitors.length){store={...store,monitors:sanitize(value.monitors),groups:value.groups,tg:value.tg,events:value.events};save();msg=`✅ 恢复成功 ${store.monitors.length} 个监控`;}
