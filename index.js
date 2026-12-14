@@ -13,7 +13,7 @@ console.log('DATA_DIR',DATA_DIR,'exists',fs.existsSync(DATA_DIR));
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let store={monitors:[],groups:[],tg:{},events:[],adminPassword:'',mysqlUrl:''};
 function adminPassword(){return store.adminPassword||ADMIN_PASSWORD;}
-function sanitize(a){return Array.isArray(a)?a.filter(m=>m&&typeof m==='object'&&m.url).map(m=>({name:String(m.name||'监控'),url:String(m.url),type:m.type||'https',group:m.group||'默认分组',codes:m.codes||'200-399',up:!!m.up,code:m.code||0,msg:m.msg||'',latency:m.latency||0,checked:m.checked||0,history:Array.isArray(m.history)?m.history:[],alerted:!!m.alerted})):[]}
+function sanitize(a){return Array.isArray(a)?a.filter(m=>m&&typeof m==='object'&&m.url).map(m=>({name:String(m.name||'监控'),url:String(m.url),type:m.type||'https',group:m.group||'默认分组',codes:m.codes||'200-399',up:!!m.up,code:m.code||0,msg:m.msg||'',latency:m.latency||0,checked:m.checked||0,history:Array.isArray(m.history)?m.history:[],alerted:!!m.alerted,enabled:m.enabled===undefined?true:!!m.enabled})):[]}
 function load(){try{const d=JSON.parse(fs.readFileSync(DATA_FILE,'utf8'));store={monitors:sanitize(d.monitors||d),groups:Array.isArray(d.groups)?d.groups:[],tg:d.tg||{},events:Array.isArray(d.events)?d.events:[],adminPassword:typeof d.adminPassword==='string'?d.adminPassword:'',mysqlUrl:typeof d.mysqlUrl==='string'?d.mysqlUrl:''};}catch(e){}return store;}
 function save(){try{fs.writeFileSync(DATA_FILE,JSON.stringify(store,null,2));}catch(e){console.error('save',e.message)}}
 load();
@@ -62,7 +62,7 @@ function parseMysqlUrl(rawIn){
     return cfg;
   }catch(e){if(/数据库名|主机/.test(e.message))throw e;throw new Error('MySQL 地址格式不对，要 mysql://账号:密码@主机:3306/数据库名');}
 }
-async function mysqlConn(){
+async function mysqlConn(createBackupTable=true){
   let cfg=mysqlConfig(); if(!cfg)return null;
   if(typeof cfg==='string')cfg=parseMysqlUrl(cfg);
   else cfg={...cfg,connectTimeout:10000,_sslMode:cfg.ssl===false?'disabled':sslModeOf(process.env.MYSQL_SSL||'')};
@@ -82,8 +82,10 @@ async function mysqlConn(){
     }
   }
   if(!conn)throw new Error(mysqlErr(lastErr));
-  try{await conn.execute('CREATE TABLE IF NOT EXISTS pymonitor_backup(id BIGINT AUTO_INCREMENT PRIMARY KEY,data LONGTEXT NOT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)');}
-  catch(e){await conn.end().catch(()=>{});throw new Error('建表失败（账号可能没建表权限）：'+mysqlErr(e));}
+  if(createBackupTable){
+    try{await conn.execute('CREATE TABLE IF NOT EXISTS pymonitor_backup(id BIGINT AUTO_INCREMENT PRIMARY KEY,data LONGTEXT NOT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)');}
+    catch(e){await conn.end().catch(()=>{});throw new Error('建表失败（账号可能没建表权限）：'+mysqlErr(e));}
+  }
   return conn;
 }
 async function backupToMysql(){
@@ -93,17 +95,114 @@ async function backupToMysql(){
   try{await conn.execute('INSERT INTO pymonitor_backup(data) VALUES(?)',[data]);return'✅ 已备份到 MySQL';}
   finally{await conn.end().catch(()=>{});}
 }
+function parseJsonValue(v){
+  if(Buffer.isBuffer(v))v=v.toString('utf8');
+  return typeof v==='string'?JSON.parse(v):v;
+}
+function normalizeGroups(groups){
+  if(!Array.isArray(groups))return[];
+  const rows=groups.map(g=>typeof g==='string'?{name:g}:g).filter(g=>g&&g.name);
+  rows.sort((a,b)=>(a.sort_order||0)-(b.sort_order||0)||(a.id||0)-(b.id||0));
+  return[...new Set(rows.map(g=>String(g.name)))];
+}
+// 原版 Flask 备份：pymonitor_backup_sets 元数据 + pymonitor_backup_rows 分表 JSON 行
+// （users/groups/monitors/incidents/app_settings/region_agents），转成 Node 版 store。
+function legacyTablesToStore(tables){
+  const groups=Array.isArray(tables.groups)?tables.groups:[];
+  const groupName=new Map(groups.map(g=>[String(g.id),String(g.name||'默认分组')]));
+  const incidents=Array.isArray(tables.incidents)?tables.incidents:[];
+  const openByMonitor=new Map();
+  for(const i of incidents)if(String(i.status||'').toLowerCase()==='open')openByMonitor.set(String(i.monitor_id),i);
+  const monitors=(Array.isArray(tables.monitors)?tables.monitors:[]).map(m=>{
+    const open=openByMonitor.get(String(m.id));
+    return{name:m.name||'监控',url:m.url||'',type:m.monitor_type||m.type||'https',
+      group:m.group||groupName.get(String(m.group_id))||'默认分组',
+      codes:m.expected_status_codes||m.codes||'200-399',
+      up:!open,code:0,msg:open?(open.reason||'故障'):'未检测',latency:0,checked:0,history:[],alerted:!!open,
+      enabled:m.enabled===undefined?true:!!m.enabled};
+  });
+  const byId=new Map((Array.isArray(tables.monitors)?tables.monitors:[]).map(m=>[String(m.id),m]));
+  const ts=v=>{const n=Number(v||0);return n>1e12?n:n*1000;};
+  const events=[];
+  for(const i of incidents){
+    const m=byId.get(String(i.monitor_id))||{};
+    if(i.started_at)events.push({name:m.name||'监控',url:m.url||'',kind:'故障',ts:ts(i.started_at),code:0});
+    if(i.ended_at)events.push({name:m.name||'监控',url:m.url||'',kind:'恢复',ts:ts(i.ended_at),code:0});
+  }
+  events.sort((a,b)=>b.ts-a.ts);
+  const settings={};
+  for(const r of(Array.isArray(tables.app_settings)?tables.app_settings:[]))if(r&&r.key)settings[r.key]=r.value;
+  // 原版电报 token 是用原版 SECRET_KEY 加密的，Node 版解不开，只带 Chat ID，保留当前 token。
+  const tg={...(store.tg||{})};
+  if(settings.telegram_chat_id)tg.chat=String(settings.telegram_chat_id);
+  return{monitors,groups:normalizeGroups(groups),tg,events:events.slice(0,200)};
+}
+function normalizeRestored(d){
+  if(Array.isArray(d))return{monitors:sanitize(d),groups:[],tg:store.tg||{},events:[]};
+  if(!d||typeof d!=='object')throw new Error('备份内容不是有效数据');
+  const tables=d.tables&&typeof d.tables==='object'?d.tables:d;
+  const looksLegacy=['users','incidents','app_settings','region_agents'].some(k=>Array.isArray(tables[k]))||
+    (Array.isArray(tables.monitors)&&tables.monitors.some(m=>m&&('monitor_type'in m||'group_id'in m||'expected_status_codes'in m)));
+  if(looksLegacy)return legacyTablesToStore(tables);
+  return{monitors:sanitize(d.monitors||[]),groups:normalizeGroups(d.groups),
+    tg:d.tg&&typeof d.tg==='object'?d.tg:(store.tg||{}),
+    events:Array.isArray(d.events)?d.events:[]};
+}
+async function mysqlTableExists(conn,name){
+  const[rows]=await conn.query('SHOW TABLES LIKE ?',[name]);
+  return rows.length>0;
+}
 async function restoreFromMysql(){
-  const conn=await mysqlConn();
-  let raw;
+  const conn=await mysqlConn(false);
+  let restored=null,source='';
   if(!conn){
     if(!fs.existsSync(BACKUP_FILE))throw new Error('未配置 MySQL，也没有本地备份。请先点「一键备份」备份一次，或配置 MYSQL_URL 后再恢复。');
-    try{raw=fs.readFileSync(BACKUP_FILE,'utf8');}catch(e){throw new Error('本地备份读取失败，请重新备份一次，或配置 MYSQL_URL 后再恢复。');}
+    let raw;try{raw=fs.readFileSync(BACKUP_FILE,'utf8');}catch(e){throw new Error('本地备份读取失败，请重新备份一次，或配置 MYSQL_URL 后再恢复。');}
+    restored=normalizeRestored(parseJsonValue(raw));source='本地 backup.json';
+  }else{
+    try{
+      // 新版单表 pymonitor_backup 与原版 sets/rows 两套都认，按时间合并候选；
+      // 优先最近一份“有监控数据”的，避免刚备份的空数据盖掉以前的原版备份。
+      const candidates=[];
+      if(await mysqlTableExists(conn,'pymonitor_backup')){
+        const[rows]=await conn.execute('SELECT id,data,created_at FROM pymonitor_backup ORDER BY id DESC LIMIT 20');
+        for(const r of rows)candidates.push({kind:'new',at:new Date(r.created_at).getTime()||0,data:r.data});
+      }
+      if(await mysqlTableExists(conn,'pymonitor_backup_sets')&&await mysqlTableExists(conn,'pymonitor_backup_rows')){
+        const[cols]=await conn.query('SHOW COLUMNS FROM pymonitor_backup_sets');
+        const hasStatus=cols.some(c=>(c.Field||c.field)==='status');
+        const[sets]=await conn.execute(`SELECT backup_id,created_at FROM pymonitor_backup_sets${hasStatus?" WHERE status='completed'":''} ORDER BY created_at DESC LIMIT 20`);
+        for(const r of sets)candidates.push({kind:'legacy',at:(Number(r.created_at)||0)*1000,backupId:r.backup_id});
+      }
+      if(!candidates.length)throw new Error('MySQL 里还没有备份（新版和原版备份表都没有），请先点「一键备份到 MySQL」备份一次再恢复');
+      candidates.sort((a,b)=>b.at-a.at);
+      let fallback=null,lastErr=null;
+      for(const c of candidates){
+        try{
+          let data;
+          if(c.kind==='new')data=parseJsonValue(c.data);
+          else{
+            const[rows]=await conn.execute('SELECT table_name,row_no,payload FROM pymonitor_backup_rows WHERE backup_id=? ORDER BY table_name,row_no',[c.backupId]);
+            const tables={};
+            for(const r of rows){
+              if(['checks','region_checks'].includes(r.table_name))continue; // 原版历史检测表不恢复
+              (tables[r.table_name]=tables[r.table_name]||[]).push(parseJsonValue(r.payload));
+            }
+            data=tables;
+          }
+          const value=normalizeRestored(data);
+          const label=(c.kind==='legacy'?'原版 MySQL 备份':'MySQL 备份')+(c.at?'（'+new Date(c.at).toLocaleString('zh-CN')+'）':'');
+          if(value.monitors.length){restored=value;source=label;break;}
+          if(!fallback)fallback={value,label};
+        }catch(e){lastErr=e;}
+      }
+      if(!restored&&fallback){restored=fallback.value;source=fallback.label;}
+      if(!restored)throw new Error('MySQL 备份读取失败：'+mysqlErr(lastErr||new Error('备份内容为空')));
+    }finally{await conn.end().catch(()=>{});}
   }
-  else{try{const[rows]=await conn.execute('SELECT data FROM pymonitor_backup ORDER BY id DESC LIMIT 1');if(!rows.length)throw new Error('MySQL 里还没有备份，请先点「一键备份到 MySQL」备份一次再恢复');raw=rows[0].data;}finally{await conn.end().catch(()=>{});}}
-  const d=JSON.parse(raw);
-  store={monitors:sanitize(d.monitors||d),groups:Array.isArray(d.groups)?d.groups:[],tg:d.tg||{},events:Array.isArray(d.events)?d.events:[],adminPassword:typeof d.adminPassword==='string'&&d.adminPassword?d.adminPassword:store.adminPassword,mysqlUrl:store.mysqlUrl};
-  save(); return conn?'✅ 已从 MySQL 恢复':'✅ 已从本地 backup.json 恢复';
+  store={monitors:sanitize(restored.monitors),groups:restored.groups,tg:restored.tg,events:restored.events,
+    adminPassword:store.adminPassword,mysqlUrl:store.mysqlUrl};
+  save(); return `✅ 已从${source}恢复 ${store.monitors.length} 个监控、${store.groups.length} 个分组`;
 }
 // ---- 检测：HTTP/HTTPS/TCP/PING/MySQL/MariaDB（net socket 真连 3306）----
 function tcpCheck(host,port,timeout=10000){
@@ -139,7 +238,7 @@ let checking=false;
 async function runChecks(){
   if(checking||!store.monitors.length)return; checking=true;
   try{
-    const list=store.monitors;
+    const list=store.monitors.filter(m=>m.enabled!==false);
     const out=await Promise.all(list.map(checkOne));
     for(let i=0;i<out.length;i++){
       if(list[i]&&list[i].up!==out[i].up)
@@ -354,10 +453,9 @@ const server=http.createServer(async(req,res)=>{
       else if(u.pathname==='/mysql-backup'){try{msg=await backupToMysql();}catch(e){msg='❌ MySQL 备份失败：'+String(e.message||e).slice(0,160);}}
       else if(u.pathname==='/mysql-restore'){try{msg=await restoreFromMysql();runChecks();}catch(e){const m=String(e.message||e);msg='❌ MySQL 恢复失败：'+m.slice(0,240);}}
       else if(u.pathname==='/restore'){
-        try{let data=JSON.parse(String(f.get('data')||'[]'));
-          if(!Array.isArray(data)){store.groups=Array.isArray(data.groups)?data.groups:store.groups;store.tg=data.tg||store.tg;store.events=Array.isArray(data.events)?data.events:store.events;if(typeof data.adminPassword==='string'&&data.adminPassword)store.adminPassword=data.adminPassword;data=data.monitors||data.items||data.data||[];}
-          data=sanitize(data.map(m=>({name:m.name||m.title||'监控',url:m.url||m.target||'',type:m.type||'https',group:m.group||m.group_name||'默认分组',codes:m.codes||m.expected_status_codes||'200-399'})));
-          if(data.length){store.monitors=data;save();msg='✅ 恢复成功';}
+        try{const value=normalizeRestored(JSON.parse(String(f.get('data')||'[]')));
+          if(value.monitors.length){store={...store,monitors:sanitize(value.monitors),groups:value.groups,tg:value.tg,events:value.events};save();msg=`✅ 恢复成功 ${store.monitors.length} 个监控`;}
+          else msg='❌ 恢复失败：备份里没有监控数据';
         }catch(e){msg='❌ 恢复失败：文件格式不对';}
       }
       else if(u.pathname==='/addgroup'){const g=String(f.get('group')||'').trim();if(g&&!store.groups.includes(g))store.groups.push(g);save();}
