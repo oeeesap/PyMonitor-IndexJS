@@ -5,8 +5,10 @@
 const http=require('http'),fs=require('fs'),path=require('path'),net=require('net');
 const PORT=process.env.PORT||3000;
 const ADMIN_PASSWORD=process.env.ADMIN_PASSWORD||'admin';
-const DATA_FILE=process.env.DATA_FILE||path.join(__dirname,'data.json');
-const BACKUP_FILE=path.join(__dirname,'backup.json');
+const DATA_DIR=process.env.DATA_DIR||(fs.existsSync('/data')?'/data':__dirname);
+try{fs.mkdirSync(DATA_DIR,{recursive:true});}catch(e){}
+const DATA_FILE=process.env.DATA_FILE||path.join(DATA_DIR,'data.json');
+const BACKUP_FILE=path.join(DATA_DIR,'backup.json');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let store={monitors:[],groups:[],tg:{},events:[],adminPassword:''};
 function adminPassword(){return store.adminPassword||ADMIN_PASSWORD;}
