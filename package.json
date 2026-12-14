@@ -1,0 +1,9 @@
+{
+  "name": "pymonitor-indexjs",
+  "version": "1.0.0",
+  "description": "PyMonitor Node.js 版：网站/MySQL 监控，支持 MySQL 备份与恢复",
+  "main": "index.js",
+  "scripts": { "start": "node index.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "mysql2": "^3.11.0" }
+}
